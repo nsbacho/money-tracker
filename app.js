@@ -329,7 +329,8 @@ function viewHome() {
       <button class="fab transfer" data-action="new-txn" data-type="transfer" aria-label="Transfer">⇄</button>
       <button class="fab income" data-action="new-txn" data-type="income" aria-label="Add income">+</button>
     </div>
-    <h2>Tap a category to add an expense</h2>
+    <h2 style="display:flex;justify-content:space-between;align-items:center">Tap a category to add an expense <button data-action="edit-cats" style="color:var(--accent);text-transform:none;letter-spacing:0;font-size:15px;font-weight:600">Edit</button></h2>
+    <p class="hint" style="margin-top:-4px">Press and hold a category to rename or delete it.</p>
     <div class="cat-grid">${tiles}</div>`;
 }
 
@@ -416,10 +417,12 @@ function viewRecurring() {
 
 function viewSettings() {
   const s = data.settings;
-  const catRows = data.categories.filter((c) => c.type === ui.catType && !c.archived).map((c, i, arr) => `
+  const catRows = data.categories.filter((c) => c.type === ui.catType && !c.archived).map((c, i) => `
     <div class="row">
       <button style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;text-align:left" data-action="edit-cat" data-id="${c.id}">${iconHTML(c, 'sm')}<span class="title">${esc(c.name)}</span></button>
-      ${i > 0 ? `<button class="chev" style="padding:6px 8px" data-action="move-cat" data-id="${c.id}" aria-label="Move up">↑</button>` : ''}
+      <button class="row-btn" data-action="move-cat" data-id="${c.id}" aria-label="Move up" ${i > 0 ? '' : 'style="visibility:hidden"'}>↑</button>
+      <button class="row-btn" data-action="edit-cat" data-id="${c.id}" aria-label="Rename">✎</button>
+      <button class="row-btn danger" data-action="delete-cat" data-id="${c.id}" aria-label="Delete">✕</button>
     </div>`).join('');
   const accRows = activeAccounts().map((a) => `
     <button class="row" data-action="edit-acc" data-id="${a.id}">${iconHTML(a, 'sm')}
@@ -433,6 +436,7 @@ function viewSettings() {
       <button data-action="cat-type" data-type="expense" class="${ui.catType === 'expense' ? 'active' : ''}">Expense</button>
       <button data-action="cat-type" data-type="income" class="${ui.catType === 'income' ? 'active' : ''}">Income</button>
     </div>
+    <p class="hint">Tap a category or ✎ to rename it or change its icon and color. ✕ deletes it, ↑ moves it up.</p>
     <div class="card">${catRows}</div>
     <div style="margin-top:8px"><button class="btn secondary" data-action="new-cat">Add category</button></div>
 
@@ -684,6 +688,43 @@ function restore(file) {
   reader.readAsText(file);
 }
 
+function deleteCategory(cid) {
+  const c = byId('categories', cid);
+  if (!c) return;
+  const used = data.transactions.filter((t) => t.categoryId === cid).length + data.recurring.filter((r) => r.categoryId === cid).length;
+  const msg = used
+    ? `Delete "${c.name}"? It is used by ${used} ${used === 1 ? 'entry' : 'entries'}. It will disappear from your category lists, and past entries keep their category name.`
+    : `Delete "${c.name}"?`;
+  if (!confirm(msg)) return;
+  if (used) c.archived = true;
+  else data.categories = data.categories.filter((x) => x.id !== cid);
+  save();
+  if (sheetState) closeSheet();
+  render();
+  toast(`Deleted "${c.name}"`);
+}
+
+// long-press a category tile on the Overview to edit it
+let pressTimer = null, pressFired = false;
+document.addEventListener('pointerdown', (e) => {
+  const tile = e.target.closest('.cat-tile');
+  if (!tile) return;
+  pressFired = false;
+  pressTimer = setTimeout(() => {
+    pressFired = true;
+    if (navigator.vibrate) navigator.vibrate(10);
+    openSheet({ kind: 'cat', id: tile.dataset.cat, form: { ...byId('categories', tile.dataset.cat) } });
+  }, 500);
+});
+['pointerup', 'pointercancel', 'pointermove'].forEach((ev) => document.addEventListener(ev, (e) => {
+  if (ev === 'pointermove' && Math.abs(e.movementX) + Math.abs(e.movementY) < 4) return;
+  clearTimeout(pressTimer);
+}));
+document.addEventListener('contextmenu', (e) => { if (e.target.closest('.cat-tile')) e.preventDefault(); });
+document.addEventListener('click', (e) => {
+  if (pressFired && e.target.closest('.cat-tile')) { e.stopImmediatePropagation(); e.preventDefault(); pressFired = false; }
+}, true);
+
 // ---------- events ----------
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action], .tabbar button');
@@ -741,16 +782,8 @@ document.addEventListener('click', (e) => {
       if (j >= 0) { [list[i], list[j]] = [list[j], list[i]]; save(); render(); }
       break;
     }
-    case 'delete-cat': {
-      const used = data.transactions.filter((t) => t.categoryId === sheetState.id).length + data.recurring.filter((r) => r.categoryId === sheetState.id).length;
-      const msg = used ? `This category is used by ${used} entries. It will be hidden from pickers, and past entries keep it.` : 'Delete this category?';
-      if (confirm(msg)) {
-        if (used) byId('categories', sheetState.id).archived = true;
-        else data.categories = data.categories.filter((c) => c.id !== sheetState.id);
-        save(); closeSheet(); render();
-      }
-      break;
-    }
+    case 'delete-cat': deleteCategory(id || sheetState?.id); break;
+    case 'edit-cats': ui.tab = 'settings'; ui.catType = 'expense'; render(); window.scrollTo(0, 0); break;
     case 'new-acc': openSheet({ kind: 'acc', id: null, form: { name: '', icon: '🏦', color: COLORS[5], initialText: '' } }); break;
     case 'edit-acc': { const a = byId('accounts', id); openSheet({ kind: 'acc', id, form: { ...a, initialText: a.initial ? String(a.initial / 100) : '' } }); break; }
     case 'delete-acc': {

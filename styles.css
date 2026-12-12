@@ -164,3 +164,7 @@ h2 { font-size: 15px; text-transform: uppercase; letter-spacing: .04em; color: v
 .emoji-grid button.selected { background: var(--card); outline: 2px solid var(--accent); }
 .hint { font-size: 13px; color: var(--muted); margin: 6px 4px; }
 .toast { position: fixed; left: 50%; bottom: calc(80px + var(--safe-bottom)); transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 20px; font-size: 14px; z-index: 40; animation: fade .2s; max-width: 90%; text-align: center; }
+.row-btn { width: 36px; height: 36px; border-radius: 50%; color: var(--muted); font-size: 17px; flex: none; }
+.row-btn:active { background: var(--line); }
+.row-btn.danger { color: var(--expense); }
+.cat-tile { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
