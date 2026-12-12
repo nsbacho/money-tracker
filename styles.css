@@ -61,7 +61,8 @@ h2 { font-size: 13px; color: var(--muted); margin: 26px 4px 8px; font-weight: 50
   padding: 6px 0 calc(6px + var(--safe-bottom));
 }
 .tabbar { align-items: center; }
-.tabbar button { width: 56px; height: 44px; color: var(--faint); display: flex; align-items: center; justify-content: center; }
+.tabbar button { width: 64px; height: 48px; color: var(--faint); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; }
+.tab-label { font-size: 9px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
 .tabbar button.active { color: var(--accent-ink); }
 .tabbar .tab-add { width: 54px; height: 54px; border-radius: 27px; background: var(--accent); color: var(--on-accent); }
 .tabbar .tab-add:active { transform: scale(.95); }
