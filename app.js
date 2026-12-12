@@ -26,7 +26,7 @@ function addUnits(iso, unit, n) {
 }
 
 function parseAmount(str) {
-  const s = String(str).replace(/,/g, '.').replace(/[×x]/g, '*').replace(/÷/g, '/').replace(/\s/g, '');
+  const s = String(str).replace(/,/g, '.').replace(/[×x]/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s/g, '');
   if (!s || !/^[\d.+\-*/()]+$/.test(s)) return NaN;
   try {
     const v = Function(`"use strict";return (${s})`)();
@@ -505,14 +505,57 @@ function accountOptions(selected) {
   return data.accounts.filter((a) => !a.archived || a.id === selected).map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.icon)} ${esc(a.name)}</option>`).join('');
 }
 
+// ---------- calculator keypad ----------
+const OPS = ['+', '−', '×', '÷'];
+const KEYS = [['C', 'fn'], ['⌫', 'fn'], ['÷', 'op'], ['×', 'op'], ['7'], ['8'], ['9'], ['−', 'op'], ['4'], ['5'], ['6'], ['+', 'op'], ['1'], ['2'], ['3'], ['=', 'eq'], ['0', 'zero'], ['.']];
+
+function calcDisplay(f) {
+  const expr = f.amountText || '';
+  const hasOp = OPS.some((o) => expr.slice(1).includes(o));
+  const v = parseAmount(expr.replace(/[+−×÷.]$/, ''));
+  const preview = hasOp && Number.isFinite(v) ? `= ${fmt(v)}` : '';
+  return `<div class="calc-expr ${f.type}">${esc(expr) || '0'}</div><div class="calc-preview">${esc(preview) || esc(data.settings.currency)}</div>`;
+}
+
+function calculatorHTML(f) {
+  return `<div class="calc-display" id="calc-display">${calcDisplay(f)}</div>
+    <div class="calc-pad">${KEYS.map(([k, cls = '']) => `<button class="calc-key ${cls}" data-action="key" data-k="${k}">${k}</button>`).join('')}</div>`;
+}
+
+function pressKey(k) {
+  const f = sheetState.form;
+  let e = f.amountText || '';
+  const last = e.slice(-1);
+  const lastNum = e.split(/[+−×÷]/).pop();
+  if (k === 'C') e = '';
+  else if (k === '⌫') e = e.slice(0, -1);
+  else if (k === '=') {
+    const v = parseAmount(e.replace(/[+−×÷.]$/, ''));
+    if (Number.isFinite(v)) e = v > 0 ? String(v / 100) : '';
+    else return toast('Check the calculation');
+  } else if (OPS.includes(k)) {
+    if (!e) return;
+    e = OPS.includes(last) || last === '.' ? e.slice(0, -1) + k : e + k;
+  } else if (k === '.') {
+    if (lastNum.includes('.')) return;
+    e += lastNum === '' ? '0.' : '.';
+  } else {
+    if (/\.\d\d$/.test(lastNum)) return;      // max 2 decimals
+    if (lastNum === '0') e = e.slice(0, -1);  // no leading zeros
+    e += k;
+  }
+  if (e.length > 40) return;
+  f.amountText = e;
+  $('#calc-display').innerHTML = calcDisplay(f);
+}
+
 function sheetTxn() {
   const f = sheetState.form;
   const isNew = !sheetState.id;
   const types = [['expense', 'Expense'], ['income', 'Income'], ['transfer', 'Transfer']];
   return `${sheetHead(isNew ? 'New entry' : 'Edit entry')}
     <div class="segmented">${types.map(([k, l]) => `<button data-action="pick" data-field="type" data-value="${k}" class="${f.type === k ? 'active' : ''}">${l}</button>`).join('')}</div>
-    <input class="amount-input ${f.type}" id="f-amount" inputmode="decimal" placeholder="0" value="${esc(f.amountText)}" data-input="amountText" autocomplete="off">
-    <p class="hint" style="text-align:center;margin-top:-4px">${esc(data.settings.currency)} · you can type sums like 120+45</p>
+${calculatorHTML(f)}
     ${f.type === 'transfer' ? `
       <div class="field-row field">
         <div><label class="hint">From</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
@@ -532,7 +575,7 @@ function sheetRule() {
   const isNew = !sheetState.id;
   return `${sheetHead(isNew ? 'New recurring' : 'Edit recurring')}
     <div class="segmented">${[['expense', 'Expense'], ['income', 'Income']].map(([k, l]) => `<button data-action="pick" data-field="type" data-value="${k}" class="${f.type === k ? 'active' : ''}">${l}</button>`).join('')}</div>
-    <input class="amount-input ${f.type}" id="f-amount" inputmode="decimal" placeholder="0" value="${esc(f.amountText)}" data-input="amountText" autocomplete="off">
+${calculatorHTML(f)}
     <div class="field"><label>Name</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="e.g. Monthly donation"></div>
     <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>
     <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
@@ -591,7 +634,6 @@ function newTxn(type, categoryId) {
       date: ui.periodKind === 'day' ? ui.anchor : todayISO(), note: '',
     },
   });
-  setTimeout(() => $('#f-amount')?.focus(), 50);
 }
 
 function newRule(prefill = {}) {
@@ -803,6 +845,7 @@ document.addEventListener('click', (e) => {
       if (el.dataset.field === 'type' && sheetState.kind !== 'cat') f.categoryId = null;
       renderSheet();
       break;
+    case 'key': pressKey(el.dataset.k); break;
     case 'close-sheet': closeSheet(); break;
     case 'save-sheet': saveSheet(); break;
     case 'backup': shareOrDownload(`money-backup-${todayISO()}.json`, JSON.stringify(data, null, 1), 'application/json'); break;
