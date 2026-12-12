@@ -478,14 +478,36 @@ function render() {
 // ---------- sheets ----------
 let sheetState = null;
 
-function openSheet(state) { sheetState = state; renderSheet(); }
-function closeSheet() { sheetState = null; $('#sheet-root').innerHTML = ''; }
+// While a sheet is open, pin the page underneath so nothing behind it can scroll or bounce.
+let lockedScrollY = 0;
+function lockPage() {
+  if (document.body.classList.contains('sheet-open')) return;
+  lockedScrollY = window.scrollY;
+  document.body.style.top = `-${lockedScrollY}px`;
+  document.body.classList.add('sheet-open');
+}
+function unlockPage() {
+  if (!document.body.classList.contains('sheet-open')) return;
+  document.body.classList.remove('sheet-open');
+  document.body.style.top = '';
+  window.scrollTo(0, lockedScrollY);
+}
+function openSheet(state) { sheetState = state; lockPage(); renderSheet(); }
+function closeSheet() { sheetState = null; $('#sheet-root').innerHTML = ''; unlockPage(); }
+
+// Stop iOS from dragging the sheet or the page when a touch starts on something that can't scroll.
+document.addEventListener('touchmove', (e) => {
+  if (!sheetState) return;
+  const sheet = e.target.closest('.sheet');
+  if (!sheet || sheet.scrollHeight <= sheet.clientHeight) e.preventDefault();
+}, { passive: false });
 
 function renderSheet() {
   if (!sheetState) return;
   const builders = { txn: sheetTxn, rule: sheetRule, cat: sheetCat, acc: sheetAcc, period: sheetPeriod };
   const scrollTop = $('#sheet-root .sheet')?.scrollTop || 0;
-  $('#sheet-root').innerHTML = `<div class="sheet-backdrop" data-action="close-sheet"></div><div class="sheet">${builders[sheetState.kind]()}</div>`;
+  const first = !$('#sheet-root .sheet');
+  $('#sheet-root').innerHTML = `<div class="sheet-backdrop ${first ? 'anim' : ''}" data-action="close-sheet"></div><div class="sheet ${first ? 'anim' : ''}">${builders[sheetState.kind]()}</div>`;
   $('#sheet-root .sheet').scrollTop = scrollTop;
 }
 
@@ -903,7 +925,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.2';
+const APP_VERSION = '2.3';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
