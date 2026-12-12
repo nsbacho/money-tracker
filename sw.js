@@ -1,6 +1,6 @@
 // Offline support: try the network first so updates arrive quickly, fall back to the cache when offline.
-const CACHE = 'money-v4';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icons/apple-touch-icon.png', 'icons/icon-192.png'];
+const CACHE = 'money-v5';
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'icons.js', 'manifest.webmanifest', 'icons/apple-touch-icon.png', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
