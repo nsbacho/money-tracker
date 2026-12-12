@@ -461,7 +461,7 @@ function viewSettings() {
     <button class="btn secondary" data-action="export-csv">Export transactions (CSV)</button>
     <button class="btn danger" data-action="erase">Erase all data</button>
     <input type="file" id="restore-file" accept="application/json,.json" hidden>
-    <p class="hint" style="text-align:center;margin-top:20px">${data.transactions.length} transactions · ${data.recurring.length} recurring</p>`;
+    <p class="hint" style="text-align:center;margin-top:20px">${data.transactions.length} transactions · ${data.recurring.length} recurring · version ${APP_VERSION}</p>`;
 }
 
 // ---------- render ----------
@@ -908,7 +908,21 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+const APP_VERSION = '1.3';
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+    // check for a new version whenever the app comes back to the foreground
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+  }).catch(() => {});
+  // when a new version takes over, reload once so it shows immediately (but not mid-entry)
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloading) return;
+    if (sheetState) return; // don't interrupt an entry; the new version loads next time
+    reloading = true;
+    location.reload();
+  });
+}
 save();
 runRecurring();
 render();
