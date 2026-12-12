@@ -495,11 +495,32 @@ function unlockPage() {
 function openSheet(state) { sheetState = state; lockPage(); renderSheet(); }
 function closeSheet() { sheetState = null; $('#sheet-root').innerHTML = ''; unlockPage(); }
 
-// Stop iOS from dragging the sheet or the page when a touch starts on something that can't scroll.
+// Stop iOS from rubber-banding the sheet or the page. iOS only lets us cancel a drag before it
+// starts scrolling, so we decide at the start of each drag, and also keep the sheet one pixel away
+// from its top and bottom edges so a drag there scrolls the sheet instead of bouncing it.
+let touchX = 0, touchY = 0;
+const canScroll = (el) => el && el.isConnected && el.scrollHeight > el.clientHeight + 1;
+document.addEventListener('touchstart', (e) => {
+  if (!sheetState || e.touches.length !== 1) return;
+  touchX = e.touches[0].clientX;
+  touchY = e.touches[0].clientY;
+  const sheet = e.target.closest('.sheet');
+  if (!canScroll(sheet)) return;
+  const max = sheet.scrollHeight - sheet.clientHeight;
+  if (sheet.scrollTop <= 0) sheet.scrollTop = 1;
+  else if (sheet.scrollTop >= max) sheet.scrollTop = max - 1;
+}, { passive: true });
 document.addEventListener('touchmove', (e) => {
   if (!sheetState) return;
+  if (e.touches.length !== 1) { e.preventDefault(); return; }
+  const x = e.touches[0].clientX, y = e.touches[0].clientY;
+  const dy = y - touchY;
+  touchX = x; touchY = y;
   const sheet = e.target.closest('.sheet');
-  if (!sheet || sheet.scrollHeight <= sheet.clientHeight) e.preventDefault();
+  if (!canScroll(sheet)) { e.preventDefault(); return; }
+  const atTop = sheet.scrollTop <= 0;
+  const atBottom = sheet.scrollTop >= sheet.scrollHeight - sheet.clientHeight;
+  if ((atTop && dy > 0) || (atBottom && dy < 0)) e.preventDefault();
 }, { passive: false });
 
 function renderSheet() {
@@ -925,7 +946,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.3';
+const APP_VERSION = '2.4';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
