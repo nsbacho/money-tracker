@@ -60,7 +60,7 @@ function defaultData() {
   const cat = (type, name, icon, color) => ({ id: uid(), type, name, icon, color, archived: false });
   return {
     version: 1,
-    settings: { currency: 'TWD', weekStart: 1 },
+    settings: { currency: 'TWD', weekStart: 1, backupReminder: true, backupEvery: 'week' },
     accounts: [
       { id: uid(), name: 'Cash', icon: 'banknote', initial: 0, archived: false },
       { id: uid(), name: 'Card', icon: 'credit-card', initial: 0, archived: false },
@@ -457,6 +457,13 @@ function viewSettings() {
 
     <h2>Your data</h2>
     <p class="hint">Everything is stored only on this iPhone. Back up regularly and save the file to iCloud Drive. Removing the app from your home screen deletes its data.</p>
+    <div class="card" style="padding:12px 14px;margin-bottom:8px">
+      <label class="switch-row"><span>Backup reminder</span>
+        <input type="checkbox" class="switch" data-change="backupReminder" ${s.backupReminder ? 'checked' : ''}></label>
+      ${s.backupReminder ? `<div class="field" style="margin:12px 0 0"><label>Remind me</label>
+        <select data-change="backupEvery">${[['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']].map(([v, l]) => `<option value="${v}" ${s.backupEvery === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>` : ''}
+      <p class="hint" style="margin:12px 4px 0">Last backed up: ${esc(lastBackupText())}</p>
+    </div>
     <button class="btn secondary" data-action="backup">Back up (save file)</button>
     <button class="btn secondary" data-action="restore">Restore from backup</button>
     <button class="btn secondary" data-action="export-csv">Export transactions (CSV)</button>
@@ -471,7 +478,7 @@ function applyTheme() { document.documentElement.removeAttribute('data-theme'); 
 function render() {
   applyTheme();
   const views = { home: viewHome, list: viewList, recurring: viewRecurring, settings: viewSettings };
-  $('#app').innerHTML = views[ui.tab]();
+  $('#app').innerHTML = (ui.tab === 'home' ? backupBannerHTML() : '') + views[ui.tab]();
   document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
 }
 
@@ -730,16 +737,69 @@ function saveSheet() {
 }
 
 // ---------- backup / export ----------
+// Returns false only if the share sheet was cancelled. iOS can't tell us whether the file was
+// actually saved, so anything else counts as done.
 async function shareOrDownload(filename, text, mime) {
   const file = new File([text], filename, { type: mime });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: filename }); return; }
-    catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ files: [file], title: filename }); return true; }
+    catch (e) { if (e.name === 'AbortError') return false; }
   }
   const url = URL.createObjectURL(file);
   const a = Object.assign(document.createElement('a'), { href: url, download: filename });
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return true;
+}
+
+// The last backup time and the "Later" snooze are kept apart from the data, so restoring an
+// older backup file doesn't wind them back.
+const BACKUP_KEY = 'money-tracker-backup';
+const BACKUP_UNITS = { day: 'day', week: 'week', month: 'month' };
+function backupState() {
+  try { return JSON.parse(localStorage.getItem(BACKUP_KEY)) || {}; } catch { return {}; }
+}
+function setBackupState(patch) {
+  try { localStorage.setItem(BACKUP_KEY, JSON.stringify({ ...backupState(), ...patch })); } catch {}
+}
+
+async function backup() {
+  const ok = await shareOrDownload(`money-backup-${todayISO()}.json`, JSON.stringify(data, null, 1), 'application/json');
+  if (!ok) return;
+  setBackupState({ last: new Date().toISOString(), snoozedUntil: null });
+  render();
+}
+
+// Due when the reminder is on, there is something to lose, and the last backup is older than the chosen interval.
+function backupDue() {
+  const s = data.settings;
+  if (!s.backupReminder || !data.transactions.length) return false;
+  const { last, snoozedUntil } = backupState();
+  const today = todayISO();
+  if (snoozedUntil && today < snoozedUntil) return false;
+  if (!last) return true;
+  return today >= addUnits(toISO(new Date(last)), BACKUP_UNITS[s.backupEvery] || 'week', 1);
+}
+
+function lastBackupText() {
+  const { last } = backupState();
+  if (!last) return 'Never';
+  const d = new Date(last);
+  const days = Math.round((fromISO(todayISO()) - fromISO(toISO(d))) / 86400000);
+  const when = days === 0 ? 'Today' : days === 1 ? 'Yesterday' : `${days} days ago`;
+  return `${when} · ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+
+function backupBannerHTML() {
+  if (!backupDue()) return '';
+  const { last } = backupState();
+  return `<div class="banner">
+    <div class="banner-text"><b>Time to back up</b><span>${last ? `Last backup: ${esc(lastBackupText().split(' · ')[0].toLowerCase())}.` : 'You haven\'t backed up yet.'} Save a copy to iCloud Drive so your data is safe.</span></div>
+    <div class="banner-actions">
+      <button class="btn" data-action="backup">Back up now</button>
+      <button class="btn secondary" data-action="snooze-backup">Later</button>
+    </div>
+  </div>`;
 }
 
 function csvCell(v) { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; }
@@ -886,7 +946,8 @@ document.addEventListener('click', (e) => {
     case 'key': pressKey(el.dataset.k); break;
     case 'close-sheet': closeSheet(); break;
     case 'save-sheet': saveSheet(); break;
-    case 'backup': shareOrDownload(`money-backup-${todayISO()}.json`, JSON.stringify(data, null, 1), 'application/json'); break;
+    case 'backup': backup(); break;
+    case 'snooze-backup': setBackupState({ snoozedUntil: addUnits(todayISO(), 'day', 1) }); render(); break;
     case 'restore': $('#restore-file').click(); break;
     case 'export-csv': exportCSV(); break;
     case 'erase':
@@ -929,6 +990,8 @@ document.addEventListener('change', (e) => {
   if (key === 'custom-start' || key === 'custom-end') { render(); return; }
   else if (key === 'currency') { data.settings.currency = el.value; save(); }
   else if (key === 'weekStart') { data.settings.weekStart = Number(el.value); save(); }
+  else if (key === 'backupReminder') { data.settings.backupReminder = el.checked; save(); }
+  else if (key === 'backupEvery') { data.settings.backupEvery = el.value; save(); }
     else if (el.dataset.changeForm && sheetState) {
     sheetState.form[el.dataset.changeForm] = el.value;
     renderSheet();
@@ -939,14 +1002,14 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (runRecurring()) render();
+    if (runRecurring() || (ui.tab === 'home' && backupDue() !== !!$('#app .banner'))) render();
     else if (ui.tab === 'home' && ui.anchor !== todayISO() && ui.periodKind === 'day') render();
   }
 });
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.4';
+const APP_VERSION = '2.5';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
