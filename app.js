@@ -603,15 +603,15 @@ function sheetTxn() {
   return `${sheetHead(isNew ? 'New entry' : 'Edit entry')}
     <div class="segmented">${types.map(([k, l]) => `<button data-action="pick" data-field="type" data-value="${k}" class="${f.type === k ? 'active' : ''}">${l}</button>`).join('')}</div>
 ${calculatorHTML(f)}
+    <div class="field"><label>Note</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="Optional"></div>
+    <div class="field"><label>Date</label><input type="date" value="${f.date}" data-change-form="date"></div>
     ${f.type === 'transfer' ? `
       <div class="field-row field">
         <div><label class="hint">From</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
         <div><label class="hint">To</label><select data-change-form="toAccountId">${accountOptions(f.toAccountId)}</select></div>
       </div>` : `
-      <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>
-      <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>`}
-    <div class="field"><label>Date</label><input type="date" value="${f.date}" data-change-form="date"></div>
-    <div class="field"><label>Note</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="Optional"></div>
+      <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
+      <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>`}
     ${f.recurringId ? `<p class="hint">↻ Added automatically by a recurring payment. Edits here change only this entry.</p>` : ''}
     ${isNew && f.type !== 'transfer' ? `<button class="btn secondary" data-action="txn-to-rule">Make this a recurring payment…</button>` : ''}
     ${!isNew ? `<button class="btn danger" data-action="delete-txn">Delete entry</button>` : ''}`;
@@ -624,8 +624,6 @@ function sheetRule() {
     <div class="segmented">${[['expense', 'Expense'], ['income', 'Income']].map(([k, l]) => `<button data-action="pick" data-field="type" data-value="${k}" class="${f.type === k ? 'active' : ''}">${l}</button>`).join('')}</div>
 ${calculatorHTML(f)}
     <div class="field"><label>Name</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="e.g. Monthly donation"></div>
-    <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>
-    <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
     <div class="field"><label>Repeats every</label>
       <div class="field-row">
         <input type="number" min="1" max="99" inputmode="numeric" value="${f.every}" data-input="every" style="flex:0 0 80px">
@@ -635,6 +633,8 @@ ${calculatorHTML(f)}
       <div><label class="hint">First payment</label><input type="date" value="${f.start}" data-change-form="start"></div>
       <div><label class="hint">Ends (optional)</label><input type="date" value="${f.end || ''}" data-change-form="end"></div>
     </div>
+    <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
+    <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>
     ${isNew && f.start < todayISO() ? `<p class="hint">The first payment date is in the past, so entries from then until today will be added when you save.</p>` : ''}
     ${!isNew ? `<p class="hint">Changes apply to future entries. Entries already added stay as they are.</p>
       <button class="btn secondary" data-action="toggle-pause">${f.paused ? 'Resume' : 'Pause'}</button>
@@ -1009,7 +1009,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.5';
+const APP_VERSION = '2.6';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
