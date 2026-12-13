@@ -1,5 +1,5 @@
 // Offline support: try the network first so updates arrive quickly, fall back to the cache when offline.
-const CACHE = 'money-v12';
+const CACHE = 'money-v13';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'icons.js', 'manifest.webmanifest', 'icons/apple-touch-icon-v2.png', 'icons/icon-192-v2.png', 'icons/favicon-32-v2.png'];
 
 self.addEventListener('install', (e) => {
