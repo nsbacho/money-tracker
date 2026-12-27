@@ -93,12 +93,30 @@ function defaultData() {
   };
 }
 
+// Set when there is saved data that can't be read. Until the user restores a backup or starts
+// fresh, save() does nothing and the recovery screen is shown, so the saved data stays untouched.
+let damaged = null;
+
 function load() {
+  let raw = null;
   try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) return migrate(JSON.parse(raw));
-  } catch (e) { console.error(e); }
+    raw = localStorage.getItem(KEY);
+    if (raw !== null) return readData(raw);
+  } catch (e) {
+    console.error(e);
+    damaged = { raw };
+  }
   return defaultData();
+}
+// Throws if the text isn't complete Money data, rather than filling the gaps with empty lists.
+function readData(text) {
+  const d = JSON.parse(text);
+  const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  if (!isObject(d) || !Array.isArray(d.transactions) || !Array.isArray(d.categories)) throw new Error('This is not complete Money data');
+  for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
+    if (d[k] !== undefined && !(Array.isArray(d[k]) && d[k].every(isObject))) throw new Error(`The ${k} are damaged`);
+  }
+  return migrate(d);
 }
 function migrate(d) {
   const base = defaultData();
@@ -110,6 +128,7 @@ function migrate(d) {
   return d;
 }
 function save() {
+  if (damaged) return;
   try { localStorage.setItem(KEY, JSON.stringify(data)); }
   catch (e) { alert('Could not save. Storage may be full.\n' + e.message); }
 }
@@ -475,8 +494,24 @@ function viewSettings() {
 // ---------- render ----------
 function applyTheme() { document.documentElement.removeAttribute('data-theme'); }
 
+function viewDamaged() {
+  return `<h1 style="margin-top:24px">Your data can't be read</h1>
+    <p>The data saved on this phone is there, but the app can't open it. Nothing has been changed or deleted.</p>
+    <p>If you have a backup file, restore it to carry on. Anything you added after that backup won't be in it, so save the damaged data first in case it can be repaired.</p>
+    <div style="margin-top:20px">
+      <button class="btn" data-action="restore">Restore from backup</button>
+      ${damaged.raw ? '<button class="btn secondary" data-action="save-damaged">Save damaged data (file)</button>' : ''}
+      <button class="btn secondary" data-action="reload">Try again</button>
+      <button class="btn danger" data-action="start-fresh">Start with empty data</button>
+    </div>
+    <input type="file" id="restore-file" accept="application/json,.json" hidden>
+    <p class="hint" style="text-align:center;margin-top:20px">version ${APP_VERSION}</p>`;
+}
+
 function render() {
   applyTheme();
+  $('#tabbar').hidden = !!damaged;
+  if (damaged) { $('#app').innerHTML = viewDamaged(); return; }
   const views = { home: viewHome, list: viewList, recurring: viewRecurring, settings: viewSettings };
   $('#app').innerHTML = (ui.tab === 'home' ? backupBannerHTML() : '') + views[ui.tab]();
   document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
@@ -817,10 +852,9 @@ function restore(file) {
   const reader = new FileReader();
   reader.onload = () => {
     try {
-      const d = JSON.parse(reader.result);
-      if (!Array.isArray(d.transactions) || !Array.isArray(d.categories)) throw new Error('Not a Money backup file');
+      const d = readData(reader.result);
       if (!confirm(`Replace everything on this phone with this backup (${d.transactions.length} transactions)?`)) return;
-      data = migrate(d); save(); render(); toast('Backup restored');
+      damaged = null; data = d; save(); render(); toast('Backup restored');
     } catch (e) { alert('Could not restore: ' + e.message); }
   };
   reader.readAsText(file);
@@ -950,6 +984,13 @@ document.addEventListener('click', (e) => {
     case 'snooze-backup': setBackupState({ snoozedUntil: addUnits(todayISO(), 'day', 1) }); render(); break;
     case 'restore': $('#restore-file').click(); break;
     case 'export-csv': exportCSV(); break;
+    case 'save-damaged': shareOrDownload(`money-damaged-${todayISO()}.txt`, damaged.raw, 'text/plain'); break;
+    case 'reload': location.reload(); break;
+    case 'start-fresh':
+      if (confirm('Start with empty data? This permanently deletes the damaged data on this phone. Save it as a file first if you might want it repaired.') && confirm('Are you sure?')) {
+        damaged = null; data = defaultData(); save(); render(); toast('Started with empty data');
+      }
+      break;
     case 'erase':
       if (confirm('Erase ALL data on this phone? This cannot be undone. Make a backup first.') && confirm('Are you sure?')) {
         data = defaultData(); save(); render(); toast('All data erased');
@@ -1009,7 +1050,7 @@ document.addEventListener('visibilitychange', () => {
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.7';
+const APP_VERSION = '2.8';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
