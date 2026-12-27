@@ -1,8 +1,11 @@
-// Money — a personal expense tracker. All data stays on this device (localStorage).
+// Money — a personal expense tracker. All data stays on this device (localStorage), plus encrypted
+// copies on the owner's own server if automatic backup is turned on.
 
 import { ICONS } from './icons.js';
+import * as cloud from './backup.js';
 
 const KEY = 'money-tracker-v1';
+const DATA_VERSION = 2; // 2: every entry has a unique id and a "last changed" time (updated)
 const ICON_KEYS = Object.keys(ICONS);
 // maps the emoji used by version 1 to line icons
 const EMOJI_TO_ICON = {'🍔':'utensils','🍜':'soup','☕':'coffee','🍺':'beer','🍷':'wine','🛒':'shopping-cart','🍎':'apple','🚌':'bus','🚗':'car','⛽':'fuel','🚕':'car-taxi-front','✈️':'plane','🏨':'house','🏠':'house','💡':'lightbulb','💧':'droplet','📱':'smartphone','🌐':'wifi','🧾':'receipt','💊':'pill','🏥':'cross','🦷':'stethoscope','🧑‍⚕️':'stethoscope','💪':'dumbbell','👕':'shirt','👟':'footprints','💇':'scissors','✂️':'scissors','🧴':'bath','🎬':'clapperboard','🎮':'gamepad-2','🎵':'music','📚':'book-open','🎓':'graduation-cap','🖥️':'laptop','🎁':'gift','🤝':'hand-heart','❤️':'heart','🛡️':'shield-check','🐾':'paw-print','👶':'baby','🍼':'baby','🧸':'baby','🌱':'sprout','🔧':'wrench','🧹':'sparkles','🏦':'landmark','💳':'credit-card','💵':'banknote','💰':'piggy-bank','💼':'briefcase','📈':'trending-up','🪙':'coins','🏷️':'tag','🎉':'party-popper','⚽':'ticket','🏖️':'tree-palm','⛪':'church','🙏':'church','🚲':'bike','🛵':'bike','🅿️':'parking-meter','📦':'package','❓':'circle-help'};
@@ -59,7 +62,7 @@ function toast(msg) {
 function defaultData() {
   const cat = (type, name, icon, color) => ({ id: uid(), type, name, icon, color, archived: false });
   return {
-    version: 1,
+    version: DATA_VERSION,
     settings: { currency: 'TWD', weekStart: 1, backupReminder: true, backupEvery: 'week' },
     accounts: [
       { id: uid(), name: 'Cash', icon: 'banknote', initial: 0, archived: false },
@@ -96,12 +99,18 @@ function defaultData() {
 // Set when there is saved data that can't be read. Until the user restores a backup or starts
 // fresh, save() does nothing and the recovery screen is shown, so the saved data stays untouched.
 let damaged = null;
+// Set when saved entries are still in the old format, until the user has saved a copy of them.
+let upgradePending = false;
 
 function load() {
   let raw = null;
   try {
     raw = localStorage.getItem(KEY);
-    if (raw !== null) return readData(raw);
+    if (raw !== null) {
+      const d = readData(raw);
+      upgradePending = (d.version || 1) < DATA_VERSION && d.transactions.length > 0;
+      return upgradePending ? d : upgrade(d);
+    }
   } catch (e) {
     console.error(e);
     damaged = { raw };
@@ -113,10 +122,22 @@ function readData(text) {
   const d = JSON.parse(text);
   const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
   if (!isObject(d) || !Array.isArray(d.transactions) || !Array.isArray(d.categories)) throw new Error('This is not complete Money data');
+  if (d.version > DATA_VERSION) throw new Error('This data was made by a newer version of the app. Update the app first.');
   for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
     if (d[k] !== undefined && !(Array.isArray(d[k]) && d[k].every(isObject))) throw new Error(`The ${k} are damaged`);
   }
   return migrate(d);
+}
+// Brings data from any older version up to date. Only adds what is missing.
+function upgrade(d) {
+  const ids = new Set();
+  for (const t of d.transactions) {
+    if (!t.id || ids.has(t.id)) t.id = uid();
+    ids.add(t.id);
+    if (!t.updated) t.updated = t.created || Date.now();
+  }
+  d.version = DATA_VERSION;
+  return d;
 }
 function migrate(d) {
   const base = defaultData();
@@ -128,9 +149,11 @@ function migrate(d) {
   return d;
 }
 function save() {
-  if (damaged) return;
+  if (damaged) return false;
   try { localStorage.setItem(KEY, JSON.stringify(data)); }
-  catch (e) { alert('Could not save. Storage may be full.\n' + e.message); }
+  catch (e) { alert('Could not save. Storage may be full.\n' + e.message); return false; }
+  cloud.dataChanged();
+  return true;
 }
 
 let data = load();
@@ -142,6 +165,7 @@ const activeAccounts = () => data.accounts.filter((a) => !a.archived);
 function occurrence(rule, i) { return addUnits(rule.start, rule.unit, i * rule.every); }
 
 function runRecurring() {
+  if (damaged || upgradePending) return 0;
   const today = todayISO();
   let added = 0;
   for (const r of data.recurring) {
@@ -152,7 +176,7 @@ function runRecurring() {
       if (date > today || (r.end && date > r.end)) break;
       data.transactions.push({
         id: uid(), type: r.type, amount: r.amount, categoryId: r.categoryId, accountId: r.accountId,
-        date, note: r.note, recurringId: r.id, created: Date.now(),
+        date, note: r.note, recurringId: r.id, created: Date.now(), updated: Date.now(),
       });
       r.count++; added++;
     }
@@ -187,6 +211,7 @@ function ruleSummary(r) {
 // ---------- periods ----------
 const ui = {
   tab: 'home',
+  page: null, // 'setup' or 'restore' while an automatic backup screen covers the app
   periodKind: 'month',
   anchor: todayISO(),
   custom: { start: toISO(new Date(new Date().getFullYear(), new Date().getMonth(), 1)), end: todayISO() },
@@ -474,17 +499,21 @@ function viewSettings() {
 
     </div>
 
+    <h2>Automatic backup</h2>
+    <div id="cloud-box">${cloudBoxHTML()}</div>
+
     <h2>Your data</h2>
-    <p class="hint">Everything is stored only on this iPhone. Back up regularly and save the file to iCloud Drive. Removing the app from your home screen deletes its data.</p>
+    <p class="hint">${cloud.cloudConnected() ? 'Your data is on this iPhone, with encrypted copies on your backup server.' : 'Everything is stored only on this iPhone.'} Save a file to iCloud Drive now and then as a second safety net. The file is not encrypted, so anyone who opens it can read it. Removing the app from your home screen deletes its data.</p>
     <div class="card" style="padding:12px 14px;margin-bottom:8px">
       <label class="switch-row"><span>Backup reminder</span>
         <input type="checkbox" class="switch" data-change="backupReminder" ${s.backupReminder ? 'checked' : ''}></label>
       ${s.backupReminder ? `<div class="field" style="margin:12px 0 0"><label>Remind me</label>
         <select data-change="backupEvery">${[['day', 'Daily'], ['week', 'Weekly'], ['month', 'Monthly']].map(([v, l]) => `<option value="${v}" ${s.backupEvery === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>` : ''}
-      <p class="hint" style="margin:12px 4px 0">Last backed up: ${esc(lastBackupText())}</p>
+      <p class="hint" style="margin:12px 4px 0">Last file saved: ${esc(lastBackupText())}</p>
     </div>
-    <button class="btn secondary" data-action="backup">Back up (save file)</button>
-    <button class="btn secondary" data-action="restore">Restore from backup</button>
+    <button class="btn secondary" data-action="backup">Download all data (file, not encrypted)</button>
+    <button class="btn secondary" data-action="restore">Restore from a file</button>
+    ${undoButtonHTML()}
     <button class="btn secondary" data-action="export-csv">Export transactions (CSV)</button>
     <button class="btn danger" data-action="erase">Erase all data</button>
     <input type="file" id="restore-file" accept="application/json,.json" hidden>
@@ -497,9 +526,10 @@ function applyTheme() { document.documentElement.removeAttribute('data-theme'); 
 function viewDamaged() {
   return `<h1 style="margin-top:24px">Your data can't be read</h1>
     <p>The data saved on this phone is there, but the app can't open it. Nothing has been changed or deleted.</p>
-    <p>If you have a backup file, restore it to carry on. Anything you added after that backup won't be in it, so save the damaged data first in case it can be repaired.</p>
+    <p>If you have a backup, restore it to carry on. Anything you added after that backup won't be in it, so save the damaged data first in case it can be repaired.</p>
     <div style="margin-top:20px">
-      <button class="btn" data-action="restore">Restore from backup</button>
+      <button class="btn" data-action="cloud-restore">Restore from automatic backup</button>
+      <button class="btn secondary" data-action="restore">Restore from a file</button>
       ${damaged.raw ? '<button class="btn secondary" data-action="save-damaged">Save damaged data (file)</button>' : ''}
       <button class="btn secondary" data-action="reload">Try again</button>
       <button class="btn danger" data-action="start-fresh">Start with empty data</button>
@@ -510,10 +540,12 @@ function viewDamaged() {
 
 function render() {
   applyTheme();
-  $('#tabbar').hidden = !!damaged;
+  $('#tabbar').hidden = !!(damaged || upgradePending || ui.page);
+  if (ui.page) { if (!$(`[data-page="${ui.page}"]`)) drawPage(); return; } // keep what's typed
   if (damaged) { $('#app').innerHTML = viewDamaged(); return; }
+  if (upgradePending) { $('#app').innerHTML = viewUpgrade(); return; }
   const views = { home: viewHome, list: viewList, recurring: viewRecurring, settings: viewSettings };
-  $('#app').innerHTML = (ui.tab === 'home' ? backupBannerHTML() : '') + views[ui.tab]();
+  $('#app').innerHTML = (ui.tab === 'home' ? bannerHTML() : '') + views[ui.tab]();
   document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
 }
 
@@ -731,7 +763,7 @@ function saveSheet() {
     const t = s.id ? byId('transactions', s.id) : { id: uid(), created: Date.now() };
     Object.assign(t, {
       type: f.type, amount, date: f.date || todayISO(), note: f.note.trim(), accountId: f.accountId,
-      categoryId: f.type === 'transfer' ? null : f.categoryId, toAccountId: f.type === 'transfer' ? f.toAccountId : null,
+      categoryId: f.type === 'transfer' ? null : f.categoryId, toAccountId: f.type === 'transfer' ? f.toAccountId : null, updated: Date.now(),
     });
     if (!s.id) data.transactions.push(t);
     toast(s.id ? 'Saved' : `${f.type === 'expense' ? 'Expense' : f.type === 'income' ? 'Income' : 'Transfer'} added`);
@@ -800,16 +832,20 @@ function setBackupState(patch) {
 
 async function backup() {
   const ok = await shareOrDownload(`money-backup-${todayISO()}.json`, JSON.stringify(data, null, 1), 'application/json');
-  if (!ok) return;
+  if (!ok) return false;
   setBackupState({ last: new Date().toISOString(), snoozedUntil: null });
   render();
+  return true;
 }
 
 // Due when the reminder is on, there is something to lose, and the last backup is older than the chosen interval.
 function backupDue() {
   const s = data.settings;
   if (!s.backupReminder || !data.transactions.length) return false;
-  const { last, snoozedUntil } = backupState();
+  const c = cloud.cloudStatus();
+  if (cloud.cloudConnected() && !c.error && !c.paused) return false; // automatic backup has it covered
+  const { last: lastFile, snoozedUntil } = backupState();
+  const last = Math.max(lastFile ? Date.parse(lastFile) : 0, (cloud.cloudConnected() && c.last) || 0);
   const today = todayISO();
   if (snoozedUntil && today < snoozedUntil) return false;
   if (!last) return true;
@@ -850,14 +886,252 @@ function exportCSV() {
 
 function restore(file) {
   const reader = new FileReader();
-  reader.onload = () => {
+  reader.onload = async () => {
     try {
-      const d = readData(reader.result);
-      if (!confirm(`Replace everything on this phone with this backup (${d.transactions.length} transactions)?`)) return;
-      damaged = null; data = d; save(); render(); toast('Backup restored');
+      const d = upgrade(readData(reader.result));
+      if (!confirm(replaceQuestion(d))) return;
+      if (await replaceData(d)) toast('Backup restored');
     } catch (e) { alert('Could not restore: ' + e.message); }
   };
   reader.readAsText(file);
+}
+
+const entries = (n) => `${n} ${n === 1 ? 'transaction' : 'transactions'}`;
+function replaceQuestion(d, when) {
+  const now = damaged ? 'The damaged data on this phone' : `The ${entries(data.transactions.length)} on this phone now`;
+  return `This backup${when ? ` from ${when}` : ''} has ${entries(d.transactions.length)}.\n\n${now} will be replaced. A copy is kept so you can undo.`;
+}
+
+// Swaps in restored data, after putting aside a copy of what is on the phone now.
+let undoInfo = null;
+async function replaceData(next) {
+  const before = damaged
+    ? damaged.raw && { damaged: true, text: damaged.raw, count: null }
+    : data.transactions.length > 0 && { text: JSON.stringify(data), count: data.transactions.length };
+  if (before) {
+    before.at = Date.now();
+    try { await cloud.kvSet('undo', before); undoInfo = { ...before, text: null }; }
+    catch (e) { if (!confirm('A copy of your current data could not be kept, so you won\'t be able to undo. Restore anyway?')) return false; }
+  }
+  const old = { data, damaged, upgradePending };
+  data = next; damaged = null; upgradePending = false;
+  if (!save()) { ({ data, damaged, upgradePending } = old); render(); return false; }
+  if (cloud.cloudStatus().paused) cloud.pauseCloud(null);
+  ui.page = null; render(); window.scrollTo(0, 0);
+  return true;
+}
+
+function undoButtonHTML() {
+  if (!undoInfo) return '';
+  return undoInfo.damaged
+    ? '<button class="btn secondary" data-action="undo-restore">Save the old damaged data (file)</button>'
+    : `<button class="btn secondary" data-action="undo-restore">Undo restore (back to ${entries(undoInfo.count)})</button>`;
+}
+
+async function undoRestore() {
+  try {
+    const copy = await cloud.kvGet('undo');
+    if (copy.damaged) { shareOrDownload(`money-damaged-${todayISO()}.txt`, copy.text, 'text/plain'); return; }
+    const d = upgrade(readData(copy.text));
+    if (!confirm(`Go back to the data from before the restore, ${whenText(copy.at)}? It has ${entries(d.transactions.length)}. What is on this phone now is kept, so you can switch back.`)) return;
+    if (await replaceData(d)) toast('Restore undone');
+  } catch (e) { alert('Could not undo: ' + e.message); }
+}
+
+// ---------- automatic backup: status ----------
+function whenText(ms) {
+  const d = new Date(ms);
+  const days = Math.round((fromISO(todayISO()) - fromISO(toISO(d))) / 86400000);
+  const day = days === 0 ? 'today' : days === 1 ? 'yesterday' : `on ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}`;
+  return `${day} at ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
+}
+
+const PAUSED_TEXT = {
+  empty: 'This phone has no transactions, but your last backup does. Nothing is being sent, and your backups are safe.',
+  erased: 'You erased the data on this phone. Nothing is being sent, and your backups are safe.',
+};
+
+function cloudText() {
+  const c = cloud.cloudStatus();
+  const last = c.last ? `Backed up ${whenText(c.last)}` : 'No backup yet';
+  const lastLine = c.last ? `Last backup: ${whenText(c.last)}` : 'No backup yet';
+  if (c.busy) return { title: 'Backing up…', detail: '' };
+  if (c.paused) return { title: 'Paused', detail: `${PAUSED_TEXT[c.paused]} ${lastLine}.`, bad: true };
+  if (c.error?.kind === 'offline') return { title: last, detail: 'You\'re offline. New changes will be sent when you\'re connected and the app is open.' };
+  if (c.error) return { title: 'Backup failed', detail: `${c.error.message} ${lastLine}.`, bad: true };
+  return { title: last, detail: c.last ? '' : 'The first copy is sent shortly after you add something.' };
+}
+
+function cloudBoxHTML() {
+  if (!cloud.cloudConnected()) return `<p class="hint">Sends an encrypted copy of your data to your own private server shortly after each change.</p>
+    <button class="btn secondary" data-action="cloud-setup">Set up automatic backup</button>
+    <button class="btn secondary" data-action="cloud-restore">Restore onto this phone</button>`;
+  const t = cloudText();
+  return `<div class="card" style="padding:12px 16px;margin-bottom:8px" role="status">
+      <b${t.bad ? ' style="color:var(--danger)"' : ''}>${esc(t.title)}</b>${t.detail ? `<p class="hint" style="margin:4px 0 0">${esc(t.detail)}</p>` : ''}</div>
+    ${cloud.cloudStatus().paused
+      ? '<button class="btn secondary" data-action="cloud-resume">Turn automatic backup back on</button>'
+      : '<button class="btn secondary" data-action="cloud-now">Back up now</button>'}
+    <button class="btn secondary" data-action="cloud-restore">Restore a backup</button>
+    <button class="btn secondary" data-action="cloud-setup">Change server or passwords</button>
+    <button class="btn danger" data-action="cloud-off">Turn off automatic backup</button>`;
+}
+
+// Overview shows a warning when backups stopped: at once if only the user can fix it, otherwise
+// after a day of failing.
+function cloudBannerHTML() {
+  if (!cloud.cloudConnected()) return '';
+  const { paused, error } = cloud.cloudStatus();
+  const needsUser = error && ['passcode', 'too-big', 'setup'].includes(error.kind);
+  if (!paused && !needsUser && !(error && Date.now() - error.since > 86400000)) return '';
+  const t = cloudText();
+  return `<div class="banner">
+    <div class="banner-text"><b>${paused ? 'Automatic backup is paused' : 'Automatic backup isn\'t working'}</b><span>${esc(t.detail)}</span></div>
+    <div class="banner-actions">
+      ${paused ? '<button class="btn" data-action="cloud-restore">Restore</button><button class="btn secondary" data-action="cloud-resume">Turn on</button>'
+        : '<button class="btn" data-action="cloud-now">Try again</button><button class="btn secondary" data-action="backup">Save file</button>'}
+    </div>
+  </div>`;
+}
+const bannerHTML = () => cloudBannerHTML() || backupBannerHTML();
+
+// Redraws only the status, so nothing jumps while the user is doing something else.
+let shownBanner = '';
+function cloudChanged() {
+  const banner = bannerHTML();
+  const bannerNew = banner !== shownBanner;
+  shownBanner = banner;
+  if (ui.page || damaged || upgradePending) return;
+  if (ui.tab === 'settings' && $('#cloud-box')) $('#cloud-box').innerHTML = cloudBoxHTML();
+  else if (ui.tab === 'home' && bannerNew) render();
+}
+
+async function backUpNow() {
+  if (!data.transactions.length) { toast('There is nothing to back up yet'); return; }
+  toast(await cloud.send(true) ? 'Backed up' : 'Backup failed');
+}
+
+// ---------- automatic backup: full-page screens ----------
+let pageState = {};
+function openPage(page, state = {}) { ui.page = page; pageState = state; closeSheet(); $('#tabbar').hidden = true; drawPage(); window.scrollTo(0, 0); }
+function closePage() { ui.page = null; render(); window.scrollTo(0, 0); }
+function drawPage() {
+  $('#app').innerHTML = `<div class="page" data-page="${ui.page}">${ui.page === 'setup' ? viewSetup() : viewCloudRestore()}</div>`;
+}
+
+function viewSetup() {
+  const field = (id, label, attrs) => `<div class="field"><label for="${id}">${label}</label><input id="${id}" autocapitalize="off" autocorrect="off" spellcheck="false" ${attrs}></div>`;
+  return `<h1>${pageState.restoring ? 'Connect to your backups' : 'Automatic backup'}</h1>
+    <p class="hint" style="margin:10px 0 18px">${pageState.restoring ? 'Enter the same details you used before. This also turns on automatic backup on this phone.' : 'If your server already has backups, enter the same encryption password you used before.'}</p>
+    ${field('c-url', 'Server address', `type="url" inputmode="url" autocomplete="off" placeholder="money-backup.yourname.workers.dev"`)}
+    ${field('c-pass', 'Server passcode', 'type="password" autocomplete="off"')}
+    ${field('c-pw', 'Encryption password (at least 12 characters)', 'type="password" autocomplete="off"')}
+    ${pageState.restoring ? '' : field('c-pw2', 'Encryption password again', 'type="password" autocomplete="off"')}
+    <label class="switch-row" style="margin:4px 4px 16px"><span>Show what I type</span><input type="checkbox" class="switch" id="c-show"></label>
+    ${pageState.restoring ? '' : `<div class="card" style="padding:14px 16px;margin-bottom:16px">
+      <b>Write down the encryption password</b>
+      <p class="hint" style="margin:4px 0 12px">Your data is locked with it before it leaves this phone. If you lose it, nobody can recover your backups: not the server, not Cloudflare, not the app.</p>
+      <label class="switch-row"><span>I've saved it somewhere safe</span><input type="checkbox" class="switch" id="c-ack"></label></div>`}
+    <p id="c-msg" role="alert" style="color:var(--danger);margin:0 4px 12px" hidden></p>
+    <button class="btn" data-action="cloud-connect" id="c-go">Connect</button>
+    <div id="c-new" hidden><button class="btn danger" data-action="cloud-connect" data-new="1">I lost the old password. Start new backups</button></div>
+    <button class="btn secondary" data-action="close-page" style="margin-top:8px">Cancel</button>`;
+}
+
+async function connectCloud(startNew) {
+  const { restoring } = pageState;
+  const val = (id) => $('#' + id)?.value ?? '';
+  const say = (msg) => { const m = $('#c-msg'); if (m) { m.textContent = msg; m.hidden = !msg; } };
+  if (!val('c-url').trim() || !val('c-pass').trim() || !val('c-pw')) return say('Fill in all the fields.');
+  if (val('c-pw').length < 12) return say('The encryption password needs at least 12 characters.');
+  if (!restoring && val('c-pw') !== val('c-pw2')) return say('The two encryption passwords don\'t match.');
+  if (!restoring && val('c-pw') === val('c-pass').trim()) return say('Use a different encryption password. The server knows the passcode, so it must not be the same.');
+  if (!restoring && !$('#c-ack').checked) return say('Save the encryption password somewhere safe first, then turn on the switch.');
+  if (startNew && !confirm('New backups will use the password you typed. The older backups stay on the server until they age out, but only the old password can open them.')) return;
+  say('');
+  const buttons = document.querySelectorAll('.page button');
+  const go = $('#c-go');
+  buttons.forEach((b) => { b.disabled = true; }); go.textContent = 'Connecting…';
+  try {
+    const found = await cloud.connect({ url: val('c-url'), passcode: val('c-pass'), password: val('c-pw'), startNew, mustExist: restoring });
+    if (restoring || (found && !startNew && (damaged || !data.transactions.length))) openCloudRestore();
+    else { closePage(); toast('Automatic backup is on'); cloud.send(); }
+  } catch (e) {
+    console.error(e);
+    buttons.forEach((b) => { b.disabled = false; }); go.textContent = 'Connect';
+    say(e instanceof cloud.BackupError ? e.message : 'Something went wrong on this device. ' + e.message);
+    $('#c-new').hidden = restoring || !['password', 'damaged'].includes(e.kind);
+  }
+}
+
+async function openCloudRestore() {
+  if (!cloud.cloudConnected()) { openPage('setup', { restoring: true }); return; }
+  openPage('restore', { loading: true });
+  const mine = pageState;
+  try { mine.items = await cloud.listBackups(); }
+  catch (e) { mine.error = e.message; }
+  mine.loading = false;
+  if (pageState === mine && ui.page === 'restore') drawPage();
+}
+
+function viewCloudRestore() {
+  const { loading, error, items, opening, asking, message } = pageState;
+  let body;
+  if (loading) body = '<p class="empty">Loading your backups…</p>';
+  else if (error) body = `<p class="empty">${esc(error)}</p><button class="btn secondary" data-action="cloud-restore">Try again</button>`;
+  else if (!items.length) body = '<p class="empty">There are no backups on the server yet.</p>';
+  else body = `<div class="card">${items.map((b) => {
+    const d = new Date(b.created);
+    return `<button class="row" data-action="cloud-open" data-id="${esc(b.id)}" ${opening ? 'disabled' : ''}><span class="main">${esc(d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }))}
+      <div class="sub">${esc(d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }))}</div></span><span class="chev">${opening === b.id ? 'Opening…' : '›'}</span></button>`;
+  }).join('')}</div>`;
+  return `<h1>Restore a backup</h1>
+    <p class="hint" style="margin:10px 0 18px">Tap a backup to see how many transactions it has. Nothing changes until you confirm.</p>
+    ${message ? `<p role="alert" style="color:var(--danger);margin:0 4px 12px">${esc(message)}</p>` : ''}
+    ${asking ? `<div class="card" style="padding:14px 16px;margin-bottom:16px"><div class="field"><label for="r-pw">Encryption password for this backup</label>
+      <input id="r-pw" type="password" autocomplete="off" autocapitalize="off"></div>
+      <button class="btn" data-action="cloud-open" data-id="${esc(asking)}">Open backup</button></div>` : ''}
+    ${body}
+    <button class="btn secondary" data-action="close-page" style="margin-top:16px">${damaged ? 'Back' : 'Cancel'}</button>`;
+}
+
+async function openCloudBackup(id) {
+  const mine = pageState;
+  const password = mine.asking === id ? $('#r-pw')?.value : undefined;
+  Object.assign(mine, { opening: id, message: '' }); drawPage();
+  try {
+    const copy = await cloud.openBackup(id, password);
+    if (pageState !== mine || ui.page !== 'restore') return;
+    const d = upgrade(readData(JSON.stringify(copy.data)));
+    mine.opening = null; mine.asking = null; drawPage();
+    const item = mine.items.find((b) => b.id === id);
+    if (confirm(replaceQuestion(d, whenText(item.created).replace(/^on /, ''))) && await replaceData(d)) toast('Backup restored');
+  } catch (e) {
+    console.error(e);
+    if (pageState !== mine || ui.page !== 'restore') return;
+    mine.opening = null;
+    mine.asking = ['need-password', 'password'].includes(e.kind) ? id : null;
+    mine.message = e.message;
+    drawPage(); window.scrollTo(0, 0);
+  }
+}
+
+// ---------- one-time update of older data ----------
+function viewUpgrade() {
+  return `<h1 style="margin-top:24px">Save a copy first</h1>
+    <p>This version adds a "last changed" time to your ${entries(data.transactions.length)}, so automatic backup and future features can rely on it. No amounts, dates or notes change.</p>
+    <p>Save a copy of your data before the update. The file is not encrypted, so keep it somewhere private, such as iCloud Drive.</p>
+    <div style="margin-top:20px">
+      <button class="btn" data-action="upgrade-save">Save a copy and update</button>
+      <button class="btn danger" data-action="upgrade-skip">Update without a copy</button>
+    </div>`;
+}
+function finishUpgrade() {
+  const old = data;
+  data = upgrade(JSON.parse(JSON.stringify(data)));
+  if (!save()) { data = old; return; }
+  upgradePending = false;
+  runRecurring(); render(); toast('Updated');
 }
 
 function deleteCategory(cid) {
@@ -984,15 +1258,30 @@ document.addEventListener('click', (e) => {
     case 'snooze-backup': setBackupState({ snoozedUntil: addUnits(todayISO(), 'day', 1) }); render(); break;
     case 'restore': $('#restore-file').click(); break;
     case 'export-csv': exportCSV(); break;
+    case 'undo-restore': undoRestore(); break;
+    case 'cloud-setup': openPage('setup'); break;
+    case 'cloud-connect': connectCloud(!!el.dataset.new); break;
+    case 'cloud-restore': openCloudRestore(); break;
+    case 'cloud-open': openCloudBackup(id); break;
+    case 'cloud-now': backUpNow(); break;
+    case 'cloud-resume': cloud.resumeCloud(); break;
+    case 'cloud-off':
+      if (confirm('Turn off automatic backup? The copies already on your server are kept.')) cloud.disconnect().then(render);
+      break;
+    case 'close-page': closePage(); break;
+    case 'upgrade-save': backup().then((ok) => { if (ok) finishUpgrade(); }); break;
+    case 'upgrade-skip': if (confirm('Update without saving a copy first?')) finishUpgrade(); break;
     case 'save-damaged': shareOrDownload(`money-damaged-${todayISO()}.txt`, damaged.raw, 'text/plain'); break;
     case 'reload': location.reload(); break;
     case 'start-fresh':
       if (confirm('Start with empty data? This permanently deletes the damaged data on this phone. Save it as a file first if you might want it repaired.') && confirm('Are you sure?')) {
+        if (cloud.cloudStatus().last) cloud.pauseCloud('empty');
         damaged = null; data = defaultData(); save(); render(); toast('Started with empty data');
       }
       break;
     case 'erase':
-      if (confirm('Erase ALL data on this phone? This cannot be undone. Make a backup first.') && confirm('Are you sure?')) {
+      if (confirm(cloud.cloudConnected() ? 'Erase ALL data on this phone? Automatic backup will pause, and the copies on your server are kept.' : 'Erase ALL data on this phone? This cannot be undone. Make a backup first.') && confirm('Are you sure?')) {
+        if (cloud.cloudStatus().last) cloud.pauseCloud('erased');
         data = defaultData(); save(); render(); toast('All data erased');
       }
       break;
@@ -1023,6 +1312,7 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const el = e.target;
+  if (el.id === 'c-show') { document.querySelectorAll('#c-pass, #c-pw, #c-pw2').forEach((i) => { i.type = el.checked ? 'text' : 'password'; }); return; }
   if (el.id === 'restore-file' && el.files[0]) { restore(el.files[0]); el.value = ''; return; }
   const key = el.dataset.change;
   if (key === 'account') ui.account = el.value;
@@ -1043,14 +1333,14 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (runRecurring() || (ui.tab === 'home' && backupDue() !== !!$('#app .banner'))) render();
+    if (runRecurring() || (ui.tab === 'home' && !!bannerHTML() !== !!$('#app .banner'))) render();
     else if (ui.tab === 'home' && ui.anchor !== todayISO() && ui.periodKind === 'day') render();
   }
 });
 
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '2.8';
+const APP_VERSION = '3.0';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
@@ -1060,7 +1350,7 @@ if ('serviceWorker' in navigator) {
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloading) return;
-    if (sheetState) return; // don't interrupt an entry; the new version loads next time
+    if (sheetState || ui.page) return; // don't interrupt an entry; the new version loads next time
     reloading = true;
     location.reload();
   });
@@ -1068,3 +1358,8 @@ if ('serviceWorker' in navigator) {
 save();
 runRecurring();
 render();
+cloud.startCloud({
+  read: () => ({ text: JSON.stringify(data), count: data.transactions.length, ready: !damaged && !upgradePending }),
+  changed: cloudChanged,
+});
+cloud.kvGet('undo').then((u) => { if (u) { undoInfo = { ...u, text: null }; if (ui.tab === 'settings') render(); } }).catch(() => {});

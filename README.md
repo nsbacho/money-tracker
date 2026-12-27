@@ -7,9 +7,10 @@ A personal expense tracker that runs as a web app on iPhone. Add it to the home 
 - Custom categories and accounts with your own names and line icons
 - Recurring payments (weekly, monthly, yearly, or every N units) entered once and added automatically
 - Transaction list by date or category, with search
-- Backup and restore (JSON) with an optional daily / weekly / monthly reminder, CSV export, follows the iPhone light or dark setting, works offline
+- Optional automatic backup: encrypted on the phone, then sent to your own private Cloudflare server ([server/](server/))
+- Backup and restore as a file (JSON, not encrypted) with an optional reminder, CSV export, follows the iPhone light or dark setting, works offline
 
-All data is stored only on the device (browser localStorage). No server, no account, no tracking.
+All data is stored on the device (browser localStorage). If you turn on automatic backup, encrypted copies also go to your own server, which never receives the encryption password. No account, no tracking.
 
 Plain HTML, CSS and JavaScript with no build step. Hosted on GitHub Pages.
 
