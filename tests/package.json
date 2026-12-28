@@ -1,0 +1,9 @@
+{
+  "name": "money-tracker-tests",
+  "description": "Browser tests only. The app itself has no build step and no dependencies.",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "1.63.0" }
+}
