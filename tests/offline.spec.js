@@ -2,11 +2,16 @@
 import { test as base, expect, sample } from './helpers.js';
 const test = base.extend({ serviceWorkers: 'allow' });
 
-// Opens the app and waits until the service worker is in charge and its first reload is over.
+// Installs the service worker from a blank page, then opens the app. (On a real first visit the app
+// reloads itself once when the worker takes over, which would get in the way here.)
 const install = async (app, seed = sample()) => {
+  await app.page.goto(`${app.site.origin}/blank`);
+  await app.page.evaluate(async () => {
+    const reg = await navigator.serviceWorker.register('/money-tracker/sw.js', { scope: '/money-tracker/' });
+    while (reg.active?.state !== 'activated') await new Promise((done) => { setTimeout(done, 50); });
+  });
   await app.open(seed);
-  await app.page.waitForFunction(() => navigator.serviceWorker.controller?.state === 'activated');
-  await app.launch();
+  expect(await app.page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
 };
 const shown = (app) => expect(app.page.locator('.chart-center')).toBeVisible();
 
