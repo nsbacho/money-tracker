@@ -12,6 +12,6 @@ A personal expense tracker that runs as a web app on iPhone. Add it to the home 
 
 All data is stored on the device (browser localStorage). If you turn on automatic backup, encrypted copies also go to your own server, which never receives the encryption password. No account, no tracking.
 
-Plain HTML, CSS and JavaScript with no build step. Hosted on GitHub Pages.
+Plain HTML, CSS and JavaScript with no build step. Hosted on GitHub Pages. Browser tests are in [tests/](tests/) and run on every pull request.
 
 Icons: [Lucide](https://lucide.dev) (ISC License).

@@ -31,11 +31,19 @@ function addUnits(iso, unit, n) {
   return toISO(new Date(y, m, Math.min(d.getDate(), daysInMonth(y, m))));
 }
 
+// Reads a number typed with commas. 12,500 and 1,234.56 use them between thousands, 12,50 as the
+// decimal point. Anything unclear, such as 1,23,4 or 12.500, becomes NaN rather than a guess.
+function readCommas(num) {
+  if (/^[1-9]\d{0,2}(,\d{3})+(\.\d{0,2})?$/.test(num)) return num.replace(/,/g, '');
+  if (/^\d*,\d{1,2}$/.test(num)) return num.replace(',', '.');
+  return /^\d*\.?\d{0,2}$/.test(num) ? num : 'NaN';
+}
+
 function parseAmount(str) {
-  const s = String(str).replace(/,/g, '.').replace(/[×x]/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s/g, '');
-  if (!s || !/^[\d.+\-*/()]+$/.test(s)) return NaN;
+  const s = String(str).replace(/[×x]/g, '*').replace(/÷/g, '/').replace(/−/g, '-').replace(/\s/g, '');
+  if (!s || !/^[\d.,+\-*/()]+$/.test(s)) return NaN;
   try {
-    const v = Function(`"use strict";return (${s})`)();
+    const v = Function(`"use strict";return (${s.replace(/[\d.,]+/g, readCommas)})`)();
     return Number.isFinite(v) ? Math.round(v * 100) : NaN;
   } catch { return NaN; }
 }
@@ -59,6 +67,7 @@ function toast(msg) {
 }
 
 // ---------- data ----------
+const UNIT_LABEL = { day: ['day', 'days', 'Daily'], week: ['week', 'weeks', 'Weekly'], month: ['month', 'months', 'Monthly'], year: ['year', 'years', 'Yearly'] };
 function defaultData() {
   const cat = (type, name, icon, color) => ({ id: uid(), type, name, icon, color, archived: false });
   return {
@@ -101,11 +110,13 @@ function defaultData() {
 let damaged = null;
 // Set when saved entries are still in the old format, until the user has saved a copy of them.
 let upgradePending = false;
+// The saved text this tab last read or wrote, to notice when another tab has saved something.
+let stored = null;
 
 function load() {
   let raw = null;
   try {
-    raw = localStorage.getItem(KEY);
+    raw = stored = localStorage.getItem(KEY);
     if (raw !== null) {
       const d = readData(raw);
       upgradePending = (d.version || 1) < DATA_VERSION && d.transactions.length > 0;
@@ -126,7 +137,66 @@ function readData(text) {
   for (const k of ['accounts', 'categories', 'transactions', 'recurring']) {
     if (d[k] !== undefined && !(Array.isArray(d[k]) && d[k].every(isObject))) throw new Error(`The ${k} are damaged`);
   }
-  return migrate(d);
+  if (d.settings !== undefined && !isObject(d.settings)) throw new Error('The settings are damaged');
+  migrate(d);
+  checkFields(d);
+  return d;
+}
+
+const isText = (x) => typeof x === 'string';
+const isNumber = (x) => typeof x === 'number' && Number.isFinite(x);
+const missing = (x) => x === undefined || x === null;
+const isFlag = (x) => missing(x) || typeof x === 'boolean';
+function isDate(s) {
+  const [, y, m, d] = (isText(s) && s.match(/^(\d{1,6})-(\d\d)-(\d\d)$/)) || [];
+  if (!y || m < 1 || m > 12 || d < 1) return false;
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  return d <= [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+}
+// Throws if any value is one the app can't work with, saying where it is. It never changes or
+// drops anything. Everything an older version could have saved must pass: fields it left out, and
+// links to an account or category that no longer exists.
+function checkFields(d) {
+  const check = (what, tests) => { for (const [name, ok] of Object.entries(tests)) if (!ok) throw new Error(`${what} has a damaged ${name}`); };
+  const s = d.settings;
+  check('This data', { version: missing(d.version) || isNumber(d.version) });
+  check('This data', {
+    currency: isText(s.currency) && /^[A-Za-z]{3}$/.test(s.currency),
+    'week start': [0, 1, 2, 3, 4, 5, 6].includes(s.weekStart),
+    'backup reminder': isFlag(s.backupReminder) && (missing(s.backupEvery) || isText(s.backupEvery)),
+  });
+  for (const [list, what] of [['accounts', 'Account'], ['categories', 'Category'], ['recurring', 'Recurring payment']]) {
+    const ids = new Set();
+    d[list].forEach((x, i) => {
+      check(`${what} ${i + 1}`, { id: isText(x.id) && x.id !== '' && !ids.has(x.id) });
+      ids.add(x.id);
+    });
+  }
+  d.accounts.forEach((a, i) => check(`Account ${i + 1}`, {
+    name: isText(a.name), 'starting balance': missing(a.initial) || isNumber(a.initial), 'deleted mark': isFlag(a.archived),
+  }));
+  d.categories.forEach((c, i) => check(`Category ${i + 1}`, {
+    name: isText(c.name), type: c.type === 'expense' || c.type === 'income', 'deleted mark': isFlag(c.archived),
+  }));
+  const isLink = (x) => missing(x) || isText(x);
+  const shared = (x) => ({
+    amount: isNumber(x.amount) && x.amount > 0, note: missing(x.note) || isText(x.note), account: isLink(x.accountId), category: isLink(x.categoryId),
+  });
+  d.transactions.forEach((t, i) => check(`Transaction ${i + 1}`, {
+    id: !t.id || isText(t.id), // upgrade() adds missing ids
+    type: ['expense', 'income', 'transfer'].includes(t.type), date: isDate(t.date), ...shared(t),
+    'transfer account': isLink(t.toAccountId), 'recurring link': isLink(t.recurringId),
+    time: [t.created, t.updated].every((x) => missing(x) || isNumber(x)),
+  }));
+  d.recurring.forEach((r, i) => {
+    const what = `Recurring payment ${i + 1}`;
+    check(what, {
+      type: r.type === 'expense' || r.type === 'income', ...shared(r), 'pause mark': isFlag(r.paused),
+      schedule: Number.isInteger(r.every) && r.every > 0 && Object.hasOwn(UNIT_LABEL, r.unit) && Number.isInteger(r.count) && r.count >= 0,
+      'start date': isDate(r.start), 'end date': !r.end || isDate(r.end),
+    });
+    check(what, { schedule: isDate(occurrence(r, r.count)) });
+  });
 }
 // Brings data from any older version up to date. Only adds what is missing.
 function upgrade(d) {
@@ -144,16 +214,51 @@ function migrate(d) {
   d.settings = { ...base.settings, ...(d.settings || {}) };
   for (const k of ['accounts', 'categories', 'transactions', 'recurring']) if (!Array.isArray(d[k])) d[k] = [];
   for (const item of [...d.categories, ...d.accounts]) {
-    if (!ICONS[item.icon]) item.icon = EMOJI_TO_ICON[item.icon] || 'tag';
+    if (!Object.hasOwn(ICONS, item.icon)) item.icon = EMOJI_TO_ICON[item.icon] || 'tag';
   }
   return d;
 }
 function save() {
   if (damaged) return false;
-  try { localStorage.setItem(KEY, JSON.stringify(data)); }
+  const text = JSON.stringify(data);
+  try { localStorage.setItem(KEY, text); }
   catch (e) { alert('Could not save. Storage may be full.\n' + e.message); return false; }
+  stored = text;
   cloud.dataChanged();
   return true;
+}
+// Picks up what another open tab has saved. Returns true if there was something new.
+function syncTabs() {
+  let raw = null;
+  try { raw = localStorage.getItem(KEY); } catch {}
+  if (raw === null || raw === stored) return false;
+  const before = data;
+  damaged = null; upgradePending = false;
+  data = load();
+  const gone = (list, id) => before[list].some((x) => x.id === id) && !byId(list, id);
+  if (gone('accounts', ui.account)) ui.account = 'all';
+  if (damaged || upgradePending) closeSheet();
+  const f = sheetState?.form;
+  if (f) {
+    // the open form points at an account or category the other tab removed, so it has to be picked again
+    let changed = false;
+    for (const k of ['accountId', 'toAccountId']) if (gone('accounts', f[k])) { f[k] = activeAccounts().find((a) => a.id !== f.accountId)?.id; changed = true; }
+    if (gone('categories', f.categoryId)) { f.categoryId = null; changed = true; }
+    if (changed) { sheetState.recheck = true; renderSheet(); }
+  }
+  return true;
+}
+// Makes a change and saves it, or leaves everything as it was if it can't be saved. The change is
+// made to the newest saved data, so two open tabs never overwrite each other. The function can
+// return false to stop. Look things up by id inside it, because the data may just have been reloaded.
+function commit(change) {
+  syncTabs();
+  if (damaged || upgradePending) { render(); return false; }
+  const before = JSON.stringify(data);
+  if (change() === false) return false;
+  if (save()) return true;
+  data = JSON.parse(before);
+  return false;
 }
 
 let data = load();
@@ -165,7 +270,15 @@ const activeAccounts = () => data.accounts.filter((a) => !a.archived);
 function occurrence(rule, i) { return addUnits(rule.start, rule.unit, i * rule.every); }
 
 function runRecurring() {
-  if (damaged || upgradePending) return 0;
+  let added = 0;
+  if (!commit(() => { added = addDueEntries(); return added > 0; })) return 0;
+  toast(addedText(added));
+  return added;
+}
+const addedText = (n) => `Added ${n} recurring ${n === 1 ? 'entry' : 'entries'}`;
+
+// Adds every recurring entry that is due, without saving.
+function addDueEntries() {
   const today = todayISO();
   let added = 0;
   for (const r of data.recurring) {
@@ -181,7 +294,6 @@ function runRecurring() {
       r.count++; added++;
     }
   }
-  if (added) { save(); toast(`Added ${added} recurring ${added === 1 ? 'entry' : 'entries'}`); }
   return added;
 }
 
@@ -190,19 +302,28 @@ function nextDate(rule) {
   return rule.end && d > rule.end ? null : d;
 }
 
-// count of occurrences dated on or before today, so editing a rule never back-fills
-function countThroughToday(rule) {
-  const today = todayISO();
+// count of occurrences dated on or before a day, so editing a rule never back-fills
+function countThrough(rule, day) {
   let i = 0;
-  while (i < 5000) {
+  while (i < 100000) {
     const d = occurrence(rule, i);
-    if (d > today || (rule.end && d > rule.end)) break;
+    if (d > day || (rule.end && d > rule.end)) break;
     i++;
   }
   return i;
 }
 
-const UNIT_LABEL = { day: ['day', 'days', 'Daily'], week: ['week', 'weeks', 'Weekly'], month: ['month', 'months', 'Monthly'], year: ['year', 'years', 'Yearly'] };
+// Changes a rule. Entries dated before today are never added because of it.
+function changeRule(r, fields) {
+  const today = todayISO(), yesterday = addUnits(today, 'day', -1);
+  const finished = !nextDate(r);
+  const todayDone = r.count > 0 && occurrence(r, r.count - 1) >= today;
+  const scheduleChanged = r.start !== fields.start || r.unit !== fields.unit || r.every !== fields.every;
+  Object.assign(r, fields);
+  if (finished) r.count = Math.max(scheduleChanged ? 0 : r.count, countThrough(r, todayDone ? today : yesterday));
+  else if (scheduleChanged) r.count = countThrough(r, today);
+}
+
 function ruleSummary(r) {
   const [one, many, adverb] = UNIT_LABEL[r.unit];
   return r.every === 1 ? adverb : `Every ${r.every} ${many}`;
@@ -302,10 +423,10 @@ function sheetPeriod() {
   return `<div class="sheet-head"><span></span><span class="title">Show</span><button class="save" data-action="close-sheet">Done</button></div>
     <div class="choice-list card">${kinds.map(([k, l]) => `<button class="row" data-action="period-kind" data-kind="${k}"><span class="main">${l}</span>${ui.periodKind === k ? '<span class="check">✓</span>' : ''}</button>`).join('')}</div>
     ${ui.periodKind === 'custom' ? `<div class="field-row field" style="margin-top:12px">
-      <div><label class="hint">From</label><input type="date" data-change="custom-start" value="${ui.custom.start}"></div>
-      <div><label class="hint">To</label><input type="date" data-change="custom-end" value="${ui.custom.end}"></div></div>` : ''}
+      <div><label class="hint">From</label><input type="date" data-change="custom-start" value="${esc(ui.custom.start)}"></div>
+      <div><label class="hint">To</label><input type="date" data-change="custom-end" value="${esc(ui.custom.end)}"></div></div>` : ''}
     <h2>Account</h2>
-    <div class="choice-list card">${[{ id: 'all', name: 'All accounts' }, ...activeAccounts()].map((a) => `<button class="row" data-action="pick-account" data-id="${a.id}"><span class="main">${esc(a.name)}</span>${ui.account === a.id ? '<span class="check">✓</span>' : ''}</button>`).join('')}</div>`;
+    <div class="choice-list card">${[{ id: 'all', name: 'All accounts' }, ...activeAccounts()].map((a) => `<button class="row" data-action="pick-account" data-id="${esc(a.id)}"><span class="main">${esc(a.name)}</span>${ui.account === a.id ? '<span class="check">✓</span>' : ''}</button>`).join('')}</div>`;
 }
 
 function txnTitle(t) {
@@ -321,10 +442,10 @@ function txnRowHTML(t) {
   const acc = byId('accounts', t.accountId);
   const sign = t.type === 'expense' ? '−' : t.type === 'income' ? '+' : '';
   const sub = [t.type !== 'transfer' && acc ? acc.name : '', t.note].filter(Boolean).join(' · ');
-  return `<button class="row" data-action="edit-txn" data-id="${t.id}">
+  return `<button class="row" data-action="edit-txn" data-id="${esc(t.id)}">
     ${iconHTML(cat, 'sm')}
     <div class="main"><div class="title">${esc(txnTitle(t))}${t.recurringId ? ' <span class="badge">↻</span>' : ''}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>
-    <div class="amount ${t.type}">${sign}${fmt(t.amount)}</div>
+    <div class="amount ${esc(t.type)}">${sign}${fmt(t.amount)}</div>
   </button>`;
 }
 
@@ -336,7 +457,10 @@ function viewHome() {
   const totalExp = exp.reduce((s, t) => s + t.amount, 0);
   const totalInc = inc.reduce((s, t) => s + t.amount, 0);
   const perCat = new Map();
-  for (const t of exp) perCat.set(t.categoryId, (perCat.get(t.categoryId) || 0) + t.amount);
+  for (const t of exp) {
+    const cid = byId('categories', t.categoryId) ? t.categoryId : null; // null: no longer exists
+    perCat.set(cid, (perCat.get(cid) || 0) + t.amount);
+  }
 
   const ranked = [...perCat.entries()].sort((a, b) => b[1] - a[1]);
   const gap = ranked.length > 1 ? 1 : 0;
@@ -352,11 +476,19 @@ function viewHome() {
   const balance = accIds.reduce((s, id) => s + accountBalance(id), 0);
 
   const rankOf = new Map(ranked.map(([cid], i) => [cid, i]));
-  const cats = activeCats('expense').slice().sort((a, b) => (perCat.get(b.id) || 0) - (perCat.get(a.id) || 0));
+  const active = activeCats('expense');
+  // deleted categories stay in the list while they have spending in this period, so it adds up to the total
+  const removed = ranked.filter(([cid]) => !active.some((c) => c.id === cid)).map(([cid]) => ({ ...(byId('categories', cid) || { id: null, name: 'Uncategorised' }), removed: true }));
+  const cats = [...active, ...removed].sort((a, b) => (perCat.get(b.id) || 0) - (perCat.get(a.id) || 0));
   const rows = cats.map((c) => {
     const amt = perCat.get(c.id) || 0;
     const color = amt ? `color-mix(in srgb, var(--chart) ${Math.max(55, Math.round(SHADES[Math.min(rankOf.get(c.id), SHADES.length - 1)] * 100))}%, var(--bg))` : 'var(--faint)';
-    return `<button class="cat-row ${amt ? '' : 'zero'}" data-action="quick-add" data-cat="${c.id}">
+    if (c.removed) return `<div class="cat-row">
+      <span style="color:${color}">${svgIcon(c.icon, 22)}</span>
+      <span class="name">${esc(c.name)}${c.id === null ? '' : ' <span class="sub">(deleted)</span>'}</span>
+      <span class="amt">${fmt(amt)}</span>
+    </div>`;
+    return `<button class="cat-row ${amt ? '' : 'zero'}" data-action="quick-add" data-cat="${esc(c.id)}">
       <span style="color:${color}">${svgIcon(c.icon, 22)}</span>
       <span class="name">${esc(c.name)}</span>
       <span class="amt">${amt ? fmt(amt) : '–'}</span>
@@ -445,9 +577,9 @@ function viewRecurring() {
     const c = byId('categories', r.categoryId);
     const nd = nextDate(r);
     const status = r.paused ? 'Paused' : nd ? `Next: ${fromISO(nd).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}` : 'Finished';
-    return `<button class="row" data-action="edit-rule" data-id="${r.id}">${iconHTML(c, 'sm')}
+    return `<button class="row" data-action="edit-rule" data-id="${esc(r.id)}">${iconHTML(c, 'sm')}
       <div class="main"><div class="title">${esc(r.note || c?.name || 'Recurring')}</div><div class="sub">${esc(ruleSummary(r))} · ${esc(status)}</div></div>
-      <div class="amount ${r.type}" style="${r.paused ? 'opacity:.5' : ''}">${r.type === 'expense' ? '−' : '+'}${fmt(r.amount)}</div></button>`;
+      <div class="amount ${esc(r.type)}" style="${r.paused ? 'opacity:.5' : ''}">${r.type === 'expense' ? '−' : '+'}${fmt(r.amount)}</div></button>`;
   }).join('');
   const monthly = data.recurring.filter((r) => !r.paused && nextDate(r)).reduce((s, r) => {
     const perMonth = { day: 30.44, week: 4.345, month: 1, year: 1 / 12 }[r.unit] / r.every;
@@ -465,13 +597,13 @@ function viewSettings() {
   const s = data.settings;
   const catRows = data.categories.filter((c) => c.type === ui.catType && !c.archived).map((c, i) => `
     <div class="row">
-      <button style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;text-align:left" data-action="edit-cat" data-id="${c.id}">${iconHTML(c, 'sm')}<span class="title">${esc(c.name)}</span></button>
-      <button class="row-btn" data-action="move-cat" data-id="${c.id}" aria-label="Move up" ${i > 0 ? '' : 'style="visibility:hidden"'}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
-      <button class="row-btn" data-action="edit-cat" data-id="${c.id}" aria-label="Rename"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button>
-      <button class="row-btn danger" data-action="delete-cat" data-id="${c.id}" aria-label="Delete"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <button style="display:flex;align-items:center;gap:12px;flex:1;min-width:0;text-align:left" data-action="edit-cat" data-id="${esc(c.id)}">${iconHTML(c, 'sm')}<span class="title">${esc(c.name)}</span></button>
+      <button class="row-btn" data-action="move-cat" data-id="${esc(c.id)}" aria-label="Move up" ${i > 0 ? '' : 'style="visibility:hidden"'}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg></button>
+      <button class="row-btn" data-action="edit-cat" data-id="${esc(c.id)}" aria-label="Rename"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button>
+      <button class="row-btn danger" data-action="delete-cat" data-id="${esc(c.id)}" aria-label="Delete"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     </div>`).join('');
   const accRows = activeAccounts().map((a) => `
-    <button class="row" data-action="edit-acc" data-id="${a.id}">${iconHTML(a, 'sm')}
+    <button class="row" data-action="edit-acc" data-id="${esc(a.id)}">${iconHTML(a, 'sm')}
       <div class="main"><div class="title">${esc(a.name)}</div></div>
       <div class="amount">${fmt(accountBalance(a.id))}</div><span class="chev">›</span></button>`).join('');
   return `
@@ -493,7 +625,7 @@ function viewSettings() {
     <h2>Preferences</h2>
     <div class="card" style="padding:12px 14px">
       <div class="field"><label>Currency</label>
-        <select data-change="currency">${[...new Set([s.currency, ...CURRENCIES])].map((c) => `<option ${c === s.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
+        <select data-change="currency">${[...new Set([s.currency, ...CURRENCIES])].map((c) => `<option ${c === s.currency ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
       <div class="field" style="margin:0"><label>Week starts on</label>
         <select data-change="weekStart"><option value="1" ${s.weekStart === 1 ? 'selected' : ''}>Monday</option><option value="0" ${s.weekStart === 0 ? 'selected' : ''}>Sunday</option></select></div>
 
@@ -612,11 +744,11 @@ function sheetHead(title) {
 
 function categoryPickerHTML(type, selected) {
   return `<div class="pick-grid">${activeCats(type).map((c) => `
-    <button class="pick ${c.id === selected ? 'selected' : ''}" data-action="pick" data-field="categoryId" data-value="${c.id}">${iconHTML(c, 'sm')}<span class="n">${esc(c.name)}</span></button>`).join('')}</div>`;
+    <button class="pick ${c.id === selected ? 'selected' : ''}" data-action="pick" data-field="categoryId" data-value="${esc(c.id)}">${iconHTML(c, 'sm')}<span class="n">${esc(c.name)}</span></button>`).join('')}</div>`;
 }
 
 function accountOptions(selected) {
-  return data.accounts.filter((a) => !a.archived || a.id === selected).map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
+  return data.accounts.filter((a) => !a.archived || a.id === selected).map((a) => `<option value="${esc(a.id)}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
 }
 
 // ---------- calculator keypad ----------
@@ -628,7 +760,7 @@ function calcDisplay(f) {
   const hasOp = OPS.some((o) => expr.slice(1).includes(o));
   const v = parseAmount(expr.replace(/[+−×÷.]$/, ''));
   const preview = hasOp && Number.isFinite(v) ? `= ${fmt(v)}` : '';
-  return `<div class="calc-expr ${f.type}">${esc(expr) || '0'}</div><div class="calc-preview">${esc(preview) || esc(data.settings.currency)}</div>`;
+  return `<div class="calc-expr ${esc(f.type)}">${esc(expr) || '0'}</div><div class="calc-preview">${esc(preview) || esc(data.settings.currency)}</div>`;
 }
 
 function calculatorHTML(f) {
@@ -671,7 +803,7 @@ function sheetTxn() {
     <div class="segmented">${types.map(([k, l]) => `<button data-action="pick" data-field="type" data-value="${k}" class="${f.type === k ? 'active' : ''}">${l}</button>`).join('')}</div>
 ${calculatorHTML(f)}
     <div class="field"><label>Note</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="Optional"></div>
-    <div class="field"><label>Date</label><input type="date" value="${f.date}" data-change-form="date"></div>
+    <div class="field"><label>Date</label><input type="date" value="${esc(f.date)}" data-change-form="date"></div>
     ${f.type === 'transfer' ? `
       <div class="field-row field">
         <div><label class="hint">From</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
@@ -693,12 +825,12 @@ ${calculatorHTML(f)}
     <div class="field"><label>Name</label><input type="text" value="${esc(f.note)}" data-input="note" placeholder="e.g. Monthly donation"></div>
     <div class="field"><label>Repeats every</label>
       <div class="field-row">
-        <input type="number" min="1" max="99" inputmode="numeric" value="${f.every}" data-input="every" style="flex:0 0 80px">
+        <input type="number" min="1" max="99" inputmode="numeric" value="${esc(f.every)}" data-input="every" style="flex:0 0 80px">
         <select data-change-form="unit">${['day', 'week', 'month', 'year'].map((u) => `<option value="${u}" ${f.unit === u ? 'selected' : ''}>${UNIT_LABEL[u][f.every == 1 ? 0 : 1]}</option>`).join('')}</select>
       </div></div>
     <div class="field-row field">
-      <div><label class="hint">First payment</label><input type="date" value="${f.start}" data-change-form="start"></div>
-      <div><label class="hint">Ends (optional)</label><input type="date" value="${f.end || ''}" data-change-form="end"></div>
+      <div><label class="hint">First payment</label><input type="date" value="${esc(f.start)}" data-change-form="start"></div>
+      <div><label class="hint">Ends (optional)</label><input type="date" value="${esc(f.end)}" data-change-form="end"></div>
     </div>
     <div class="field"><label>Account</label><select data-change-form="accountId">${accountOptions(f.accountId)}</select></div>
     <div class="field"><label>Category</label>${categoryPickerHTML(f.type, f.categoryId)}</div>
@@ -754,19 +886,29 @@ function newRule(prefill = {}) {
 }
 
 function saveSheet() {
+  syncTabs();
+  if (damaged || upgradePending) return render();
   const s = sheetState, f = s.form;
+  if (s.recheck) { s.recheck = false; return toast('Your data changed in another tab. Check the account and category, then save again.'); }
+  let ok, message = '';
   if (s.kind === 'txn') {
     const amount = parseAmount(f.amountText);
     if (!(amount > 0)) return toast('Enter an amount');
     if (f.type !== 'transfer' && !f.categoryId) return toast('Pick a category');
     if (f.type === 'transfer' && f.accountId === f.toAccountId) return toast('Choose two different accounts');
-    const t = s.id ? byId('transactions', s.id) : { id: uid(), created: Date.now() };
-    Object.assign(t, {
-      type: f.type, amount, date: f.date || todayISO(), note: f.note.trim(), accountId: f.accountId,
-      categoryId: f.type === 'transfer' ? null : f.categoryId, toAccountId: f.type === 'transfer' ? f.toAccountId : null, updated: Date.now(),
+    ok = commit(() => {
+      let t = byId('transactions', s.id);
+      if (!t) { // new, or deleted in another tab while this form was open
+        t = { id: s.id || uid(), created: f.created || Date.now() };
+        if (f.recurringId) t.recurringId = f.recurringId;
+        data.transactions.push(t);
+      }
+      Object.assign(t, {
+        type: f.type, amount, date: f.date || todayISO(), note: f.note.trim(), accountId: f.accountId,
+        categoryId: f.type === 'transfer' ? null : f.categoryId, toAccountId: f.type === 'transfer' ? f.toAccountId : null, updated: Date.now(),
+      });
     });
-    if (!s.id) data.transactions.push(t);
-    toast(s.id ? 'Saved' : `${f.type === 'expense' ? 'Expense' : f.type === 'income' ? 'Income' : 'Transfer'} added`);
+    message = s.id ? 'Saved' : `${f.type === 'expense' ? 'Expense' : f.type === 'income' ? 'Income' : 'Transfer'} added`;
   } else if (s.kind === 'rule') {
     const amount = parseAmount(f.amountText);
     const every = Math.max(1, Math.min(99, parseInt(f.every, 10) || 1));
@@ -775,32 +917,39 @@ function saveSheet() {
     if (!f.start) return toast('Pick the first payment date');
     if (f.end && f.end < f.start) return toast('End date is before the first payment');
     const fields = { type: f.type, amount, categoryId: f.categoryId, accountId: f.accountId, note: f.note.trim(), every, unit: f.unit, start: f.start, end: f.end || null, paused: f.paused };
-    if (s.id) {
-      const r = byId('recurring', s.id);
-      const scheduleChanged = r.start !== fields.start || r.unit !== fields.unit || r.every !== fields.every;
-      Object.assign(r, fields);
-      if (scheduleChanged) r.count = countThroughToday(r);
-      toast('Saved');
-    } else {
-      data.recurring.push({ id: uid(), count: 0, ...fields });
-    }
-    save();
-    if (!s.id && !runRecurring()) toast('Recurring payment added');
+    let added = 0;
+    ok = commit(() => {
+      added = addDueEntries(); // anything already due under the old schedule
+      if (!s.id) data.recurring.push({ id: uid(), count: 0, ...fields });
+      else {
+        let r = byId('recurring', s.id);
+        if (!r) data.recurring.push(r = { id: s.id, count: f.count, start: f.start, unit: f.unit, every }); // deleted in another tab
+        changeRule(r, fields);
+      }
+      added += addDueEntries();
+    });
+    message = added ? addedText(added) : s.id ? 'Saved' : 'Recurring payment added';
   } else if (s.kind === 'cat') {
     if (!f.name.trim()) return toast('Enter a name');
-    const c = s.id ? byId('categories', s.id) : { id: uid(), archived: false };
-    Object.assign(c, { name: f.name.trim(), icon: f.icon || 'tag', type: f.type });
-    if (!s.id) data.categories.push(c);
-    ui.catType = f.type;
+    ok = commit(() => {
+      let c = byId('categories', s.id);
+      if (!c) data.categories.push(c = { id: s.id || uid(), archived: false });
+      Object.assign(c, { name: f.name.trim(), icon: f.icon || 'tag', type: f.type });
+    });
+    if (ok) ui.catType = f.type;
   } else if (s.kind === 'acc') {
     if (!f.name.trim()) return toast('Enter a name');
     const initial = f.initialText.trim() ? parseAmount(f.initialText) : 0;
-    if (Number.isNaN(initial)) return toast('Starting balance is not a number');
-    const a = s.id ? byId('accounts', s.id) : { id: uid(), archived: false };
-    Object.assign(a, { name: f.name.trim(), icon: f.icon || 'wallet', initial });
-    if (!s.id) data.accounts.push(a);
+    if (Number.isNaN(initial)) return toast('Check the starting balance. Type it like 12,500 or 12500.50');
+    ok = commit(() => {
+      let a = byId('accounts', s.id);
+      if (!a) data.accounts.push(a = { id: s.id || uid(), archived: false });
+      Object.assign(a, { name: f.name.trim(), icon: f.icon || 'wallet', initial });
+    });
   }
-  save(); closeSheet(); render();
+  if (!ok) return; // save() has said why; keep the form and what was typed
+  if (message) toast(message);
+  closeSheet(); render();
 }
 
 // ---------- backup / export ----------
@@ -905,6 +1054,7 @@ function replaceQuestion(d, when) {
 // Swaps in restored data, after putting aside a copy of what is on the phone now.
 let undoInfo = null;
 async function replaceData(next) {
+  syncTabs();
   const before = damaged
     ? damaged.raw && { damaged: true, text: damaged.raw, count: null }
     : data.transactions.length > 0 && { text: JSON.stringify(data), count: data.transactions.length };
@@ -917,7 +1067,7 @@ async function replaceData(next) {
   data = next; damaged = null; upgradePending = false;
   if (!save()) { ({ data, damaged, upgradePending } = old); render(); return false; }
   if (cloud.cloudStatus().paused) cloud.pauseCloud(null);
-  ui.page = null; render(); window.scrollTo(0, 0);
+  ui.page = null; ui.account = 'all'; render(); window.scrollTo(0, 0);
   return true;
 }
 
@@ -1127,6 +1277,7 @@ function viewUpgrade() {
     </div>`;
 }
 function finishUpgrade() {
+  if (syncTabs() && !upgradePending) return render(); // another tab has done it
   const old = data;
   data = upgrade(JSON.parse(JSON.stringify(data)));
   if (!save()) { data = old; return; }
@@ -1142,9 +1293,11 @@ function deleteCategory(cid) {
     ? `Delete "${c.name}"? It is used by ${used} ${used === 1 ? 'entry' : 'entries'}. It will disappear from your category lists, and past entries keep their category name.`
     : `Delete "${c.name}"?`;
   if (!confirm(msg)) return;
-  if (used) c.archived = true;
-  else data.categories = data.categories.filter((x) => x.id !== cid);
-  save();
+  if (!commit(() => {
+    if (!byId('categories', cid)) return false;
+    if ([...data.transactions, ...data.recurring].some((x) => x.categoryId === cid)) byId('categories', cid).archived = true;
+    else data.categories = data.categories.filter((x) => x.id !== cid);
+  })) return;
   if (sheetState) closeSheet();
   render();
   toast(`Deleted "${c.name}"`);
@@ -1154,7 +1307,7 @@ function deleteCategory(cid) {
 let pressTimer = null, pressFired = false;
 document.addEventListener('pointerdown', (e) => {
   const tile = e.target.closest('.cat-row');
-  if (!tile) return;
+  if (!tile?.dataset.cat) return; // deleted categories can't be edited
   pressFired = false;
   pressTimer = setTimeout(() => {
     pressFired = true;
@@ -1196,7 +1349,10 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'delete-txn':
-      if (confirm('Delete this entry?')) { data.transactions = data.transactions.filter((t) => t.id !== sheetState.id); save(); closeSheet(); render(); }
+      if (confirm('Delete this entry?')) {
+        const gone = sheetState.id;
+        if (commit(() => { data.transactions = data.transactions.filter((t) => t.id !== gone); })) { closeSheet(); render(); }
+      }
       break;
     case 'txn-to-rule':
       newRule({ type: f.type, amountText: f.amountText, categoryId: f.categoryId, accountId: f.accountId, note: f.note, start: f.date });
@@ -1208,26 +1364,33 @@ document.addEventListener('click', (e) => {
       break;
     }
     case 'toggle-pause': {
-      const r = byId('recurring', sheetState.id);
-      r.paused = !r.paused;
-      if (!r.paused) r.count = Math.max(r.count, countThroughToday(r)); // don't back-fill the paused stretch
-      save(); toast(r.paused ? 'Paused' : 'Resumed'); closeSheet(); render();
+      const rid = sheetState.id, paused = !f.paused;
+      if (commit(() => {
+        const r = byId('recurring', rid);
+        if (!r) return;
+        r.paused = paused;
+        if (!paused) r.count = Math.max(r.count, countThrough(r, todayISO())); // don't back-fill the paused stretch
+      })) { toast(paused ? 'Paused' : 'Resumed'); closeSheet(); render(); }
       break;
     }
     case 'delete-rule':
       if (confirm('Delete this recurring payment? Entries already added are kept.')) {
-        data.recurring = data.recurring.filter((r) => r.id !== sheetState.id); save(); closeSheet(); render();
+        const gone = sheetState.id;
+        if (commit(() => { data.recurring = data.recurring.filter((r) => r.id !== gone); })) { closeSheet(); render(); }
       }
       break;
     case 'cat-type': ui.catType = el.dataset.type; render(); break;
     case 'new-cat': openSheet({ kind: 'cat', id: null, form: { name: '', icon: 'tag', type: ui.catType } }); break;
     case 'edit-cat': openSheet({ kind: 'cat', id, form: { ...byId('categories', id) } }); break;
     case 'move-cat': {
-      const list = data.categories;
-      const i = list.findIndex((c) => c.id === id);
-      let j = i - 1;
-      while (j >= 0 && (list[j].type !== list[i].type || list[j].archived)) j--;
-      if (j >= 0) { [list[i], list[j]] = [list[j], list[i]]; save(); render(); }
+      if (commit(() => {
+        const list = data.categories;
+        const i = list.findIndex((c) => c.id === id);
+        let j = i - 1;
+        while (j >= 0 && (list[j].type !== list[i].type || list[j].archived)) j--;
+        if (j < 0) return false;
+        [list[i], list[j]] = [list[j], list[i]];
+      })) render();
       break;
     }
     case 'delete-cat': deleteCategory(id || sheetState?.id); break;
@@ -1238,11 +1401,16 @@ document.addEventListener('click', (e) => {
       if (activeAccounts().length <= 1) { toast('You need at least one account'); break; }
       const used = data.transactions.some((t) => t.accountId === sheetState.id || t.toAccountId === sheetState.id);
       if (confirm(used ? 'This account has entries. It will be hidden, and past entries keep it.' : 'Delete this account?')) {
-        if (used) byId('accounts', sheetState.id).archived = true;
-        else data.accounts = data.accounts.filter((a) => a.id !== sheetState.id);
-        for (const r of data.recurring) if (r.accountId === sheetState.id) r.accountId = activeAccounts()[0].id;
-        if (ui.account === sheetState.id) ui.account = 'all';
-        save(); closeSheet(); render();
+        const gone = sheetState.id;
+        const ok = commit(() => {
+          if (!byId('accounts', gone) || !activeAccounts().some((a) => a.id !== gone)) return false; // changed in another tab
+          if (data.transactions.some((t) => t.accountId === gone || t.toAccountId === gone)) byId('accounts', gone).archived = true;
+          else data.accounts = data.accounts.filter((a) => a.id !== gone);
+          for (const r of data.recurring) if (r.accountId === gone) r.accountId = activeAccounts()[0].id;
+        });
+        if (!ok) break;
+        if (ui.account === gone) ui.account = 'all';
+        closeSheet(); render();
       }
       break;
     }
@@ -1275,14 +1443,19 @@ document.addEventListener('click', (e) => {
     case 'reload': location.reload(); break;
     case 'start-fresh':
       if (confirm('Start with empty data? This permanently deletes the damaged data on this phone. Save it as a file first if you might want it repaired.') && confirm('Are you sure?')) {
+        if (syncTabs() && !damaged) { render(); break; } // another tab has repaired it
+        const old = { data, damaged };
+        damaged = null; data = defaultData();
+        if (!save()) { ({ data, damaged } = old); break; }
         if (cloud.cloudStatus().last) cloud.pauseCloud('empty');
-        damaged = null; data = defaultData(); save(); render(); toast('Started with empty data');
+        ui.account = 'all'; render(); toast('Started with empty data');
       }
       break;
     case 'erase':
       if (confirm(cloud.cloudConnected() ? 'Erase ALL data on this phone? Automatic backup will pause, and the copies on your server are kept.' : 'Erase ALL data on this phone? This cannot be undone. Make a backup first.') && confirm('Are you sure?')) {
+        if (!commit(() => { data = defaultData(); })) break;
         if (cloud.cloudStatus().last) cloud.pauseCloud('erased');
-        data = defaultData(); save(); render(); toast('All data erased');
+        ui.account = 'all'; render(); toast('All data erased');
       }
       break;
   }
@@ -1319,10 +1492,10 @@ document.addEventListener('change', (e) => {
   else if (key === 'custom-start') ui.custom.start = el.value || ui.custom.start;
   else if (key === 'custom-end') ui.custom.end = el.value || ui.custom.end;
   if (key === 'custom-start' || key === 'custom-end') { render(); return; }
-  else if (key === 'currency') { data.settings.currency = el.value; save(); }
-  else if (key === 'weekStart') { data.settings.weekStart = Number(el.value); save(); }
-  else if (key === 'backupReminder') { data.settings.backupReminder = el.checked; save(); }
-  else if (key === 'backupEvery') { data.settings.backupEvery = el.value; save(); }
+  else if (key === 'currency') commit(() => { data.settings.currency = el.value; });
+  else if (key === 'weekStart') commit(() => { data.settings.weekStart = Number(el.value); });
+  else if (key === 'backupReminder') commit(() => { data.settings.backupReminder = el.checked; });
+  else if (key === 'backupEvery') commit(() => { data.settings.backupEvery = el.value; });
     else if (el.dataset.changeForm && sheetState) {
     sheetState.form[el.dataset.changeForm] = el.value;
     renderSheet();
@@ -1333,14 +1506,18 @@ document.addEventListener('change', (e) => {
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (runRecurring() || (ui.tab === 'home' && !!bannerHTML() !== !!$('#app .banner'))) render();
+    const changed = syncTabs();
+    if (runRecurring() || changed || (ui.tab === 'home' && !!bannerHTML() !== !!$('#app .banner'))) render();
     else if (ui.tab === 'home' && ui.anchor !== todayISO() && ui.periodKind === 'day') render();
   }
 });
 
+// Another tab saved something: show it here too.
+window.addEventListener('storage', (e) => { if (e.key === KEY && syncTabs()) render(); });
+
 // ---------- start ----------
 if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-const APP_VERSION = '3.0';
+const APP_VERSION = '3.1';
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
     // check for a new version whenever the app comes back to the foreground
