@@ -1,0 +1,7 @@
+// Cloudflare hosting for the app: static files only, no server code.
+// The backup server (server/worker.js) is a separate Worker and is not touched by this.
+{
+  "name": "money",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "." }
+}
